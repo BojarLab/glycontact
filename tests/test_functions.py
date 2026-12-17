@@ -326,10 +326,12 @@ def test_correct_dataframe(real_data):
 
 # ── lwca.py ──────────────────────────────────────────────────────────────────
 
-pytest_torch = pytest.importorskip("torch", reason="torch not installed")
-
-import torch
-from glycontact.lwca import LinearWarmupCosineAnnealingLR, linear_warmup_decay
+try:
+  import torch
+  from glycontact.lwca import LinearWarmupCosineAnnealingLR, linear_warmup_decay
+except ImportError:
+  torch = None
+needs_torch = pytest.mark.skipif(torch is None, reason="torch not installed")
 
 
 def _make_optimizer(lr=0.1):
@@ -404,9 +406,11 @@ def test_lwca_get_last_lr():
 
 # ── learning.py ──────────────────────────────────────────────────────────────
 
-pytest_torch = pytest.importorskip("torch", reason="torch not installed")
-
-from glycontact.learning import node2y, periodic_mse, periodic_rmse, build_baselines, sample_angle
+try:
+  from glycontact.learning import node2y, periodic_mse, periodic_rmse, build_baselines, sample_angle
+except ImportError:
+  node2y = None
+needs_learning = pytest.mark.skipif(node2y is None, reason="torch or torch_geometric not installed")
 
 
 def test_node2y_all_zero_returns_none():
@@ -649,17 +653,17 @@ def test_ramachandran_plot_with_filepath(tmp_path):
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_make_gif():
   df = pd.DataFrame([[0,1],[1,0]], index=['1_MAN','2_GLC'], columns=['1_MAN','2_GLC'])
-  with patch('glycontact.visualize.imageio.mimsave') as mock_save:
-    with patch('glycontact.visualize.display'):
-      with patch('glycontact.visualize.Image'):
+  with patch('imageio.mimsave') as mock_save:
+    with patch('IPython.display.display'):
+      with patch('IPython.display.Image'):
         make_gif('pfx', [df])
   mock_save.assert_called_once()
 
 
 def test_make_gif_writes_a_frame_per_table_on_one_scale(tmp_path):
   df = pd.DataFrame([[0.,1.],[1.,0.]], index=['1_MAN','2_GLC'], columns=['1_MAN','2_GLC'])
-  with patch('glycontact.visualize.display'):
-    with patch('glycontact.visualize.Image'):
+  with patch('IPython.display.display'):
+    with patch('IPython.display.Image'):
       with patch('glycontact.visualize.draw_contact_map', wraps=draw_contact_map) as mock_draw:
         make_gif(str(tmp_path/'pfx'), [df, 3 * df])
   assert all(call.kwargs['vmin'] == 0 and call.kwargs['vmax'] == 3 for call in mock_draw.call_args_list)
@@ -844,7 +848,7 @@ def test_do_3d_plotting_color_and_mobile(pdb_tmp):
 
 def test_do_3d_plotting_creates_view_when_none(pdb_tmp):
   mock_view = MagicMock()
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch.dict('glycontact.visualize.map_dict', {'MAN': 'Manb1'}):
       _do_3d_plotting(str(pdb_tmp), _MAN_COORDS, _MAN_LABELS, view=None)
   mock_view.addModel.assert_called_once()
@@ -864,7 +868,7 @@ def test_plot_glycan_3D_basic():
     'atom_name':['C1','C2'], 'x':[1.,2.], 'y':[1.,2.], 'z':[1.,2.],
     'residue_number':[1,1], 'monosaccharide':['MAN','MAN']
   })
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch('glycontact.visualize.get_example_pdb', return_value='fake.pdb'):
       with patch('glycontact.visualize.extract_3D_coordinates', return_value=mock_df):
         with patch('glycontact.visualize._do_3d_plotting'):
@@ -879,7 +883,7 @@ def test_plot_glycan_3D_with_filepath(tmp_path):
     'atom_name':['C1'], 'x':[1.], 'y':[1.], 'z':[1.],
     'residue_number':[1], 'monosaccharide':['MAN']
   })
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch('glycontact.visualize.extract_3D_coordinates', return_value=mock_df):
       with patch('glycontact.visualize._do_3d_plotting'):
         result = plot_glycan_3D('Man(a1-2)Man', filepath=pdb)
@@ -893,7 +897,7 @@ def test_plot_superimposed_glycans_no_animate(pdb_tmp):
     'rmsd': 1.23
   }
   mock_view = MagicMock()
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch('glycontact.visualize._do_3d_plotting'):
       result = plot_superimposed_glycans(superpos, animate=False)
   mock_view.addLabel.assert_called_once()
@@ -907,7 +911,7 @@ def test_plot_superimposed_glycans_animate(pdb_tmp):
     'rmsd': 0.5
   }
   mock_view = MagicMock()
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch('glycontact.visualize._do_3d_plotting'):
       plot_superimposed_glycans(superpos, animate=True)
   mock_view.spin.assert_called_once_with(True)
@@ -920,10 +924,10 @@ def test_plot_superimposed_glycans_with_filepath(pdb_tmp):
     'rmsd': 0.5
   }
   mock_view = MagicMock()
-  with patch('glycontact.visualize.py3Dmol.view', return_value=mock_view):
+  with patch('py3Dmol.view', return_value=mock_view):
     with patch('glycontact.visualize._do_3d_plotting'):
-      with patch('glycontact.visualize.display'):
-        with patch('glycontact.visualize.HTML'):
+      with patch('IPython.display.display'):
+        with patch('IPython.display.HTML'):
           result = plot_superimposed_glycans(superpos, filepath='out.png', animate=False)
   assert result == mock_view
 

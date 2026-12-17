@@ -1,14 +1,11 @@
 import networkx as nx
 import numpy as np
-import imageio
-import py3Dmol
+# imageio, py3Dmol, IPython, and scipy.stats load in the functions that use them, as together they cost a second and a half of import glycontact
 import viscose as vc
 from pathlib import Path
-from scipy import stats
 from scipy.cluster import hierarchy
 from collections import Counter, defaultdict
 from typing import Dict, Tuple, List, Optional, Union
-from IPython.display import Image, display, HTML
 from glycontact.process import (inter_structure_variability_table, get_structure_graph, structure_graphs, df_to_pdb_content,
                                 monosaccharide_preference_structure, map_dict, get_example_pdb, extract_3D_coordinates, unilectin_data, _finish)
 from glycowork.glycan_data.stats import cohen_d, get_alphaN
@@ -22,7 +19,7 @@ def draw_contact_map(act, filepath='', size = 0.5, return_plot=False, vmin=None,
     """Visualizes an atom contact map as a heatmap, with the closest contacts darkest.
     Args:
         act (pd.DataFrame): The atom contact table from make_atom_contact_table()
-        filepath (str, optional): Path to save the figure (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save the figure (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
         size (float, optional): Text size for the plot. Defaults to 0.5.
         return_plot (bool, optional): If True, returns the plot object instead of showing it. Defaults to False.
         vmin (float, optional): Value at the dark end of the color scale. If None, the table's smallest.
@@ -52,6 +49,8 @@ def make_gif(prefix, tables, palette=None):
     """
     if not len(tables):
         return
+    import imageio
+    from IPython.display import Image, display
     output_path = f'{prefix}_animation.gif'
     vmin, vmax = min(np.nanmin(table.values) for table in tables), max(np.nanmax(table.values) for table in tables)
     images = [draw_contact_map(table, return_plot=True, vmin=vmin, vmax=vmax, palette=palette).figure.to_rgba(100.0)[..., :3] for table in tables]
@@ -64,7 +63,7 @@ def show_correlations(corr_df,font_size=1,filepath='',palette=None):
     Args:
         corr_df (pd.DataFrame): Correlation matrix as a DataFrame.
         font_size (float, optional): Font size for the plot, as a multiple of the usual one. Defaults to 1.
-        filepath (str, optional): Path to save the figure (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save the figure (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
         palette (str, optional): viscose palette. If None, the one chosen with viscose.set_palette, else Aura.
     Returns:
         None: Displays the heatmap.
@@ -83,7 +82,7 @@ def show_correlation_dendrogram(corr_df, font_size = 1, filepath = '', palette =
     Args:
         corr_df (pd.DataFrame): Correlation matrix as a DataFrame.
         font_size (float, optional): Font size for the plot, as a multiple of the usual one. Defaults to 1.
-        filepath (str, optional): Path to save the figure (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save the figure (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
         palette (str, optional): viscose palette. If None, the one chosen with viscose.set_palette, else Aura.
     Returns:
         dict: Dictionary mapping cluster names, as scipy gives them (C1, C2, and so on), to lists of monosaccharides in each cluster.
@@ -164,7 +163,7 @@ def show_monosaccharide_preference_structure(df, monosaccharide, threshold, mode
         threshold (float): Distance threshold for interactions.
         mode (str, optional): Analysis mode ('default', 'monolink', or 'monosaccharide').
                             Defaults to 'default'.
-        filepath (str, optional): Path to save the figure (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save the figure (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
         palette (str, optional): viscose palette. If None, the one chosen with viscose.set_palette, else Aura.
     Returns:
         None: Displays a histogram of monosaccharide preferences.
@@ -289,6 +288,7 @@ def _do_3d_plotting(pdb_file, coords, labels, view=None, color='', bond_color=No
     Returns:
         None: Modifies the view object in-place.
     """
+    import py3Dmol
     if view is None:
         view = py3Dmol.view(width = 800, height = 800)
     # Read PDB file for connectivity information
@@ -417,6 +417,8 @@ def plot_glycan_3D(glycan, filepath = None, stereo = None, view = None, show_vol
     Returns:
         py3Dmol.view: The configured view object with rendered glycan.
     """
+    import py3Dmol
+    from IPython.display import display, HTML
     # Create view if not provided
     if view is None:
         view = py3Dmol.view(width = 800, height = 800)
@@ -460,6 +462,8 @@ def plot_superimposed_glycans(superposition_result, filepath='', animate=True, r
     Returns:
         py3Dmol.view: The configured view object with rendered superimposed glycans.
     """
+    import py3Dmol
+    from IPython.display import display, HTML
     view = py3Dmol.view(width=800, height=800)
     # Plot both structures
     _do_3d_plotting(superposition_result['ref_conformer'], superposition_result['ref_coords'], superposition_result['ref_labels'], view=view,
@@ -622,6 +626,7 @@ def find_difference(glycans, pattern=None, alternative=None, metric="SASA", stru
     with_pattern_array = np.array(with_pattern_values)
     without_pattern_array = np.array(without_pattern_values)
     differences = with_pattern_array - without_pattern_array
+    from scipy import stats
     with np.errstate(divide='ignore', invalid='ignore'):  # one pair leaves no degrees of freedom, so its p-value is NaN
         ttest_result = stats.ttest_rel(with_pattern_array, without_pattern_array)
     effect_size, _ = cohen_d(with_pattern_array, without_pattern_array, paired = True)
@@ -732,7 +737,7 @@ def ramachandran_plot(disaccharide: str,
       disaccharide: String representing the disaccharide (e.g., "Fuc(a1-2)Gal")
       structure_graphs: Dictionary of glycan structure graphs
       density: Whether to show density contours (default: True)
-      filepath: Path to save the figure, as .png, .pdf, or .svg (optional)
+      filepath: Path to save the figure, as .png, .pdf, .svg, .eps, .tif, or .pptx (optional)
       palette: viscose palette (optional; the one chosen with viscose.set_palette, else Aura)
     Returns:
       viscose figure object
@@ -742,13 +747,19 @@ def ramachandran_plot(disaccharide: str,
         raise ValueError(f"No torsion angles found for disaccharide: {disaccharide}")
     fig, ax = vc.subplots(figsize=(8, 8), palette=palette)
     xy = np.vstack([phi_angles, psi_angles])
+    # Each angle centered on its circular mean, so that a conformer across ±180° stays whole
+    center = np.degrees(np.arctan2(np.sin(np.radians(xy)).mean(axis=1), np.cos(np.radians(xy)).mean(axis=1)))[:, None]
+    centered = (xy - center + 180) % 360 - 180
     # Add density contours if requested
-    if density and len(phi_angles) > 3 and np.linalg.matrix_rank(np.cov(xy)) == 2:
-        # Calculate the point density; the densest points end up on top
-        kde = stats.gaussian_kde(xy)
-        ax.scatter(phi_angles, psi_angles, c=kde(xy), s=30)
-        grid = np.linspace(-180, 180, 145)
-        ax.contour(grid, grid, kde(np.vstack([axis.ravel() for axis in np.meshgrid(grid, grid)])).reshape(len(grid), len(grid)), levels=5, color='ink', lw=0.5, alpha=0.4, z=4)
+    if density and len(phi_angles) > 3 and np.linalg.matrix_rank(np.cov(centered)) == 2:
+        from scipy import stats
+        # Calculate the point density on the torus, the kernel summed over its periodic images; the densest points end up on top
+        kde = stats.gaussian_kde(centered)
+        density_at = lambda points: sum(kde((points - center + 180) % 360 - 180 + np.array([[dx], [dy]])) for dx in (-360, 0, 360) for dy in (-360, 0, 360))
+        ax.scatter(phi_angles, psi_angles, c=density_at(xy), s=30)
+        # 5° steps, which keep the figure's source small
+        grid = np.linspace(-180, 180, 73)
+        ax.contour(grid, grid, density_at(np.vstack([axis.ravel() for axis in np.meshgrid(grid, grid)])).reshape(len(grid), len(grid)), levels=5, color='ink', lw=0.5, alpha=0.4, z=4)
         ax.colorbar('Density')
     else:
         # Create the scatter plot
@@ -775,6 +786,7 @@ def ramachandran_plot(disaccharide: str,
     )
     ax.text(0.05, 0.95, stats_text, axes_fraction=True, va='top', halo=2.6)
     if filepath:
-        fig.save(filepath)
+        # Every file carries the figure's source, which viscose leaves out past 64 kB, as the points of a dense linkage pass
+        fig.save(filepath, source=True)
     fig.show(viewer=False)
     return fig

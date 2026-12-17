@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from itertools import combinations
 import subprocess
 import json
-import requests
+# requests loads in the functions that download, as it costs half a second of import glycontact
 import shutil
 import pickle
 import zipfile
@@ -41,6 +41,8 @@ _C1_REDUCING = ['GlcNAc', 'GalNAc', 'Glc', 'Rha', 'Man', 'Gal', 'Fuc', 'Xyl', 'G
                 'GlcNS6S', 'GlcNS3S6S', 'L-Gul', 'IdoA', '2-4-diacetimido-2-4-6-trideoxyhexose', 'D-Araf',
                 'GlcA2S', 'Ara', 'Araf', 'ManNAc', 'GalA', 'GalNAc6S', 'Qui', 'Lyx', 'Ribf', 'L-Tal', 'D-All', 'Glc6S']
 _C2_REDUCING = ['Neu5Ac', 'Fru', 'Fruf', 'Neu5Gc', 'Kdn', 'Sor', 'Tag', 'Psif', 'Kdo']
+# Every other residue PDB_TO_IUPAC names can end a glycan as well, such as Rha2Ac, Rha2Me, or QuiNAc4NAc
+_C1_REDUCING += sorted({v.split('(')[0] for v in map_dict.values() if v.strip() and not v.startswith(tuple(_C2_REDUCING))} - set(_C1_REDUCING))
 
 this_dir = Path(__file__).parent
 
@@ -79,6 +81,7 @@ def fetch_and_convert_pdbs(base_output = "glycontact/glycans_pdb"):
     Args:
     base_output (str): path where PDB files are stored.
     """
+    import requests
     # Step 1: Get all GlyToucan IDs
     available_url = "https://glycoshape.org/api/available"
     print(f"Fetching available GlyToucan IDs from {available_url}...")
@@ -345,11 +348,11 @@ def fetch_pdbs(glycan, stereo = None, my_path = None):
         print(f"Ambiguous glycan {glycan} resolved to {resolved[0]}" + (f" ({len(resolved)-1} further matches)" if len(resolved) > 1 else ""))
         glycan = resolved[0]
     glycan_path = (get_global_path() if global_path is None else global_path) / glycan if my_path is None else Path(my_path)
-    if not os.path.exists(glycan_path):
+    if not os.path.exists(glycan_path) or not os.listdir(glycan_path):
         print(f"Glycan {glycan} not found locally. Downloading from GlycoShape...")
         try:
             download_from_glycoshape(glycan)
-            if not os.path.exists(glycan_path):
+            if not os.path.exists(glycan_path) or not os.listdir(glycan_path):
                 raise FileNotFoundError(f"Download failed or no structures available for glycan: {glycan}")
         except Exception as e:
             print(f"GlycoShape download failed: {e}. Trying UniLectin as fallback...")
@@ -379,6 +382,7 @@ def get_glycoshape_IUPAC(fresh = False):
         set: Set of IUPAC-formatted glycan sequences available in the database.
     """
     if fresh:
+        import requests
         return set(entry['iupac'] for entry in requests.post('https://glycoshape.org/api/search', json = {'search_string': '', 'search_type': 'all'}).json()['results'])
     else:
         return set(entry["iupac"] for entry in glycoshape_mirror.values())
@@ -393,6 +397,7 @@ def get_glycoshape_glycans(fresh = False):
     """
     entries = [dict(entry, glytoucan = key) for key, entry in glycoshape_mirror.items()]
     if fresh:
+        import requests
         available = set(entry['ID'] for entry in requests.post('https://glycoshape.org/api/search', json = {'search_string': '', 'search_type': 'all'}).json()['results'])
         entries = [e for e in entries if e.get('ID') in available]
     cols = ['iupac', 'glytoucan', 'ID', 'glycam', 'wurcs', 'glycoct', 'smiles', 'oxford']
@@ -413,7 +418,6 @@ def download_from_glycoshape(IUPAC):
     IUPAC_clean = canonicalize_iupac(IUPAC)
     base_path = get_global_path() if global_path is None else global_path
     outpath = base_path / IUPAC_clean
-    os.makedirs(outpath, exist_ok = True)
     gly_id = None
     for key, entry in glycoshape_mirror.items():
         if entry.get('iupac') == IUPAC or entry.get('iupac') == IUPAC_clean:
@@ -422,8 +426,10 @@ def download_from_glycoshape(IUPAC):
     if not gly_id:
         raise ValueError(f"Could not find GlyToucan ID for IUPAC: {IUPAC}")
     download_url = f"https://glycoshape.org/api/download/{gly_id}"
+    import requests
     response = requests.get(download_url)
     response.raise_for_status()
+    os.makedirs(outpath, exist_ok = True)
     with tempfile.TemporaryDirectory() as tmpdir:
         zip_path = Path(tmpdir) / "glycan.zip"
         with open(zip_path, "wb") as f:
@@ -804,19 +810,17 @@ def process_interactions(coordinates_df):
                     })
     else:
         for i, c_label in enumerate(c_labels):
-            mask = (o_residues < c_residues[i])
+            distances = np.linalg.norm(o_coords - c_coords[i], axis = 1)
+            # A residue bonded to a later-numbered one (a reducing end written last) links to it, all others to the closest earlier residue
+            bonded_later = (o_residues > c_residues[i]) & (distances < 1.7)
+            mask = bonded_later if np.any(bonded_later) else (o_residues < c_residues[i])
             if np.any(mask):
-                relevant_o_coords = o_coords[mask]
-                distances = np.linalg.norm(relevant_o_coords - c_coords[i], axis = 1)
-                if len(distances) > 0:
-                    min_dist_idx = np.argmin(distances)
-                    min_dist = distances[min_dist_idx]
-                    min_idx = np.where(mask)[0][min_dist_idx]
-                    interactions.append({
-                        'Atom': c_label,
-                        'Column': o_labels[min_idx],
-                        'Value': min_dist
-                    })
+                min_idx = np.where(mask)[0][np.argmin(distances[mask])]
+                interactions.append({
+                    'Atom': c_label,
+                    'Column': o_labels[min_idx],
+                    'Value': distances[min_idx]
+                })
     # Keep the minimum distance per (source, target) monosaccharide pair, ordered by pair
     best = {}
     for interaction in interactions:
@@ -967,8 +971,7 @@ def annotate_pdb_data(pdb_dataframe, mapping_dict) :
     # Map values using the dictionary, falling back to original monosaccharide
     pdb_dataframe['IUPAC'] = pdb_dataframe['lookup_key'].map(mapping_dict).fillna(pdb_dataframe['monosaccharide'].map(lambda x: map_dict.get(x, x).split('(')[0]))
     # Drop temporary column
-    pdb_dataframe.drop('lookup_key', axis = 1, inplace = True)
-    return pdb_dataframe
+    return pdb_dataframe.drop('lookup_key', axis = 1)
 
 
 def correct_dataframe(df):
@@ -1215,7 +1218,7 @@ def _finish(fig, filepath = ''):
     """Saves a figure if given a path, and shows it inline wherever that works; only an unsaved figure may open the system's image viewer, or a script saving many figures opens a window for each.
     Args:
         fig (viscose.Figure): The finished figure.
-        filepath (str, optional): Path to save it to (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save it to (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
     Returns:
         None: Saves and shows the figure.
     """
@@ -1233,7 +1236,7 @@ def multi_glycan_monosaccharide_preference_structure(glycan, monosaccharide, ste
         stereo (str, optional): 'alpha' or 'beta' stereochemistry.
         threshold (float): Minimum distance to exclude covalent bonds.
         mode (str): 'default', 'monolink', or 'monosaccharide' for different reporting formats.
-        filepath (str, optional): Path to save the figure (.png, .pdf, or .svg). If empty, no file is saved.
+        filepath (str, optional): Path to save the figure (.png, .pdf, .svg, .eps, .tif, or .pptx). If empty, no file is saved.
         palette (str, optional): viscose palette. If None, the one chosen with viscose.set_palette, else Aura.
     Returns:
         None: Displays a bar plot of partner frequencies.
@@ -1467,8 +1470,7 @@ def group_by_silhouette(glycan_list, mode = 'X'):
         }
     df = pd.DataFrame.from_dict(silhouettes, orient = 'index')
     df.index.name = 'glycan'
-    df.reset_index(inplace = True)
-    return df.sort_values('topological_group')
+    return df.reset_index().sort_values('topological_group')
 
 
 def _find_protein_linker(df, interaction_dict):
@@ -1700,20 +1702,20 @@ def remove_and_concatenate_labels(graph):
 
 
 def trim_gcontact(G_contact):
-    """Removes node 1 (-R terminal) from glycontact graph and connects its neighbors.
+    """Removes the -R terminal node (ROH, usually node 1) from glycontact graph and connects its neighbors.
     Args:
         G_contact (nx.Graph): Glycontact graph.
     Returns:
         None: Modifies graph in-place.
     """
-    # Remove node 1 which corresponds to -R, absent from G_work
-    if 1 in G_contact and G_contact.nodes[1].get("Monosaccharide") in {"-R", "ROH"}:
-        neighbors = list(G_contact.neighbors(1))  # Get the neighbors of node 1
-        if len(neighbors) > 1:  # If node 1 has more than one neighbor
+    # Remove the node which corresponds to -R, absent from G_work, wherever the PDB numbered it
+    for node in [n for n, attrs in G_contact.nodes(data = True) if attrs.get("Monosaccharide") in {"-R", "ROH"}]:
+        neighbors = list(G_contact.neighbors(node))  # Get the neighbors of the -R node
+        if len(neighbors) > 1:  # If the -R node has more than one neighbor
             for i in range(len(neighbors)):
                 for j in range(i + 1, len(neighbors)):
                     G_contact.add_edge(neighbors[i], neighbors[j])  # Add edge between neighbors
-        G_contact.remove_node(1)  # Remove node 1
+        G_contact.remove_node(node)  # Remove the -R node
 
 
 def compare_graphs_with_attributes(G_contact, G_work):
@@ -1808,9 +1810,11 @@ def get_structure_graph(glycan, stereo = None, libr = None, example_path = None,
         merged = compute_merge_SASA_flexibility_OH(glycan, mode = 'weighted', stereo = stereo, my_path = sasa_flex_path)
     example = example_path if example_path is not None else get_example_pdb(glycan, stereo = stereo, my_path = my_path)
     res, datadict = get_annotation(glycan, example, threshold = [3.5, 4.0])
-    if skip_sasa:
-        if len(res) == 0:
+    if len(res) == 0:
+        if skip_sasa:
             return None
+        raise ValueError(f"Could not annotate {example} as {glycan}: its residues or linkages do not match the sequence")
+    if skip_sasa:
         iupac_map = res.drop_duplicates('residue_number').set_index('residue_number')['IUPAC']
         merged = pd.DataFrame({
             'Monosaccharide_id': iupac_map.index,
@@ -2069,7 +2073,6 @@ def calculate_ring_pucker(df: pd.DataFrame, residue_number: int) -> Dict:
     """
     residue = df[df['residue_number'] == residue_number]
     mono_type = residue['monosaccharide'].iloc[0]
-    is_l_sugar = mono_type in {'FUC', 'RAM', 'ARA', 'IDR'}
     # Get ring atoms based on monosaccharide type
     iupac_type = residue['IUPAC'].iloc[0]
     base_type = iupac_type.split('(')[0]
@@ -2147,10 +2150,10 @@ def calculate_ring_pucker(df: pd.DataFrame, residue_number: int) -> Dict:
             else:
                 conformation = "B2,5" if (330 <= phi_main or phi_main < 30) else "B3,O6" if (
                             150 <= phi_main < 210) else "S3,5"
-        elif theta < 45:
-            conformation = "4C1" if not is_l_sugar else "1C4"
+        elif theta < 45:  # The ring as it is: the natural chair of an L-sugar is its mirror image, 1C4
+            conformation = "4C1"
         elif theta > 135:
-            conformation = "1C4" if not is_l_sugar else "4C1"
+            conformation = "1C4"
         else:
             # Check for boat/skew-boat
             boat_types = {0: "B1,4", 60: "B2,5", 120: "B3,6", 180: "B1,4", 240: "B2,5", 300: "B3,6"}
