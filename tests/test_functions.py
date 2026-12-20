@@ -1208,3 +1208,32 @@ def test_get_glycan_shielding_all_chains():
     glycans = get_glycan_sequences_from_pdb(TEST_PROTEIN_ATTACHED)
     result = get_glycan_shielding(glycans[0], TEST_PROTEIN_ATTACHED, same_chain_only=False)
     assert isinstance(result, pd.DataFrame)
+
+
+def test_linkage_atoms_furanose():
+    from glycontact.process import _linkage_atoms
+    xyz = {(2, 'C1'): np.array([0.0, 0.0, 0.0]), (2, 'C2'): np.array([-0.5, -1.4, 0.1]), (2, 'O4'): np.array([-0.5, 1.33, 0.0]),
+           (2, 'C4'): np.array([-1.9, 1.5, 0.2]), (2, 'O5'): np.array([-3.0, 0.5, 1.0]), (3, 'O3'): np.array([1.43, 0.0, 0.1])}
+    assert _linkage_atoms(xyz, 2, 3, 3) == ('O4', 'C1')
+    assert _linkage_atoms(xyz, 2, 3, 4) == (None, None)
+
+
+@needs_torch
+def test_build_coordinates_round_trip(tmp_path):
+    from glycontact.builder import compile_glycan, build_coordinates, coordinates_to_df, find_clashes
+    plan = compile_glycan("Gal(b1-4)GlcNAc6S(b1-6)Gal1Me")
+    assert plan['residues'][0]['aglycone'] == 'OMe'
+    assert 'SO3' in plan['resname']
+    torsions = torch.tensor([[[-70.0, 120.0, -60.0], [-70.0, 180.0, 60.0]]], dtype = torch.float64).deg2rad()
+    xyz = build_coordinates(plan, torsions)
+    assert xyz.shape == (1, len(plan['atom_name']), 3)
+    pdb = tmp_path / "built.pdb"
+    pdb.write_text(df_to_pdb_content(coordinates_to_df(plan, xyz[0])))
+    measured = get_glycosidic_torsions(plan['glycan'], str(pdb))
+    assert len(measured) == 2
+    expected = {6: (-70.0, 120.0), 4: (-70.0, 180.0)}
+    for _, row in measured.iterrows():
+        assert abs((row['phi'] - expected[row['position']][0] + 180) % 360 - 180) < 0.5
+        assert abs((row['psi'] - expected[row['position']][1] + 180) % 360 - 180) < 0.5
+    counts, closest = find_clashes(plan, xyz)
+    assert counts.shape == (1,) and closest.item() > 0

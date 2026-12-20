@@ -1923,6 +1923,26 @@ def calculate_torsion_angle(coords: List[List[float]]) -> float:
     ))
 
 
+def _linkage_atoms(xyz, donor_res, acceptor_res, pos):
+    """Reads a donor's anomeric carbon and ring oxygen off the geometry of a linkage, which holds for furanoses (ring O4) and ketoses (anomeric C2) that residue names misplace.
+    Args:
+        xyz (dict): Coordinates keyed by (residue_number, atom_name).
+        donor_res (int): Residue number of the donor.
+        acceptor_res (int): Residue number of the acceptor.
+        pos (int): Linked position on the acceptor.
+    Returns:
+        tuple: (ring oxygen name, anomeric carbon name), or (None, None) if no donor C1 or C2 lies within 2 Å of the acceptor's O{pos}.
+    """
+    o = xyz.get((acceptor_res, f'O{pos}'))
+    donor = {name: coord for (res, name), coord in xyz.items() if res == donor_res and name[0] in 'CO'}
+    dist = {c: np.linalg.norm(donor[c] - o) for c in ('C1', 'C2') if c in donor and o is not None}
+    if not dist or min(dist.values()) > 2.0:
+        return None, None
+    c = min(dist, key = dist.get)
+    ring_o = [n for n, p in donor.items() if n[0] == 'O' and np.linalg.norm(p - donor[c]) < 1.7 and any(m[0] == 'C' and m != c and np.linalg.norm(donor[m] - p) < 1.7 for m in donor)]
+    return (ring_o[0] if ring_o else None), c
+
+
 def get_glycosidic_torsions(df_or_glycan, interaction_dict_or_pdb_path = None):
     """Calculate phi/psi/omega torsion angles for all glycosidic linkages in structure.
     Args:
@@ -1987,16 +2007,18 @@ def get_glycosidic_torsions(df_or_glycan, interaction_dict_or_pdb_path = None):
         acceptor_res = int(acceptor_id.split('_')[0])
         if first_mono[acceptor_res] == 'ROH':
             continue
-        # Special handling for sialic acid
-        if any(mono in donor_key for mono in {'SIA', 'NGC', '0KN'}) or map_dict.get(donor_key.split('_', 1)[1], '').startswith(('Neu', 'Kdn', 'Kdo')):
-            o5_name = 'O6'  # In sialic acid, O5 is actually O6
-            c1_name = 'C2'  # Use C2 instead of C1 for sialic acid
-        elif any(mono in donor_key for mono in {'FRU', '1CU', '0CU', '4CD', '1CD'}):
-            o5_name = 'O5'
-            c1_name = 'C2'
-        else:
-            o5_name = 'O5'
-            c1_name = 'C1'  # Normal C1 for other residues
+        o5_name, c1_name = _linkage_atoms(xyz, donor_res, acceptor_res, pos)
+        # Name-based fallback when the geometry does not show a linkage
+        if o5_name is None:
+            if any(mono in donor_key for mono in {'SIA', 'NGC', '0KN'}) or map_dict.get(donor_key.split('_', 1)[1], '').startswith(('Neu', 'Kdn', 'Kdo')):
+                o5_name = 'O6'  # In sialic acid, O5 is actually O6
+                c1_name = 'C2'  # Use C2 instead of C1 for sialic acid
+            elif any(mono in donor_key for mono in {'FRU', '1CU', '0CU', '4CD', '1CD'}):
+                o5_name = 'O5'
+                c1_name = 'C2'
+            else:
+                o5_name = 'O5'
+                c1_name = 'C1'  # Normal C1 for other residues
         coords_phi = [xyz[(donor_res, o5_name)], xyz[(donor_res, c1_name)], xyz[(acceptor_res, f'O{pos}')], xyz[(acceptor_res, f'C{pos}')]]
         has_c6 = (acceptor_res, 'C6') in xyz
         next_c = pos + 1 if (pos < 6 and has_c6) or (pos < 5 and not has_c6) else pos - 1

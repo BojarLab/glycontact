@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "glycontact"
-version = "0.7.1"
+version = "1.0.0"
 description = "A Python package for processing and analyzing glycan 3D structures"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -53,6 +53,7 @@ packages = ["glycontact"]
 "glycontact/20260929_GLYCOSHAPE.json" = "glycontact/20260929_GLYCOSHAPE.json"
 "glycontact/glycan_graphs.pkl" = "glycontact/glycan_graphs.pkl"
 "glycontact/unilectin_data.json" = "glycontact/unilectin_data.json"
+"glycontact/fragment_library.json" = "glycontact/fragment_library.json"
 
 [tool.hatch.metadata]
 allow-direct-references = true
