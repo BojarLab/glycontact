@@ -27,12 +27,12 @@ classifiers = [
 dependencies = [
     "requests",
     "mdtraj>=1.10.1",
-    "glycowork>=1.12.2",
+    "glycowork>=1.12.3",
     "ipython",
     "imageio",
     "py3Dmol",
     "tqdm",
-    "viscose>=0.4.3"
+    "viscose>=0.4.4"
 ]
 
 [project.optional-dependencies]
