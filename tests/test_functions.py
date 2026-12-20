@@ -1237,3 +1237,18 @@ def test_build_coordinates_round_trip(tmp_path):
         assert abs((row['psi'] - expected[row['position']][1] + 180) % 360 - 180) < 0.5
     counts, closest = find_clashes(plan, xyz)
     assert counts.shape == (1,) and closest.item() > 0
+
+
+@needs_torch
+def test_choose_rotamers():
+    from glycontact.builder import compile_glycan, build_coordinates, find_clashes, choose_rotamers
+    plan = compile_glycan("Neu5Gc(a2-3)Gal(b1-4)Xyl(b1-4)Xyl(b1-4)Glc")
+    torch.manual_seed(0)
+    torsions = torch.rand(32, len(plan['links']), 3, dtype = torch.float64) * 2 * np.pi - np.pi
+    default = plan['tensors']['pendant_default'].expand(32, -1)
+    before = find_clashes(plan, build_coordinates(plan, torsions))[0]
+    pendants, puckers = choose_rotamers(plan, torsions)
+    after = find_clashes(plan, build_coordinates(plan, torsions, pendants, puckers))[0]
+    assert pendants.shape == default.shape and puckers.shape == (32, len(plan['residues']))
+    assert (after <= before).all() and after.sum() < before.sum() and (puckers != 0).any()
+    assert torch.equal(pendants[before == 0], default[before == 0]) and not puckers[before == 0].any()

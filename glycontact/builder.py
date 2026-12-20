@@ -681,3 +681,67 @@ def find_clashes(plan, xyz, cutoff = 2.0, heavy_only = True, pairs = None, chunk
         return torch.zeros(len(xyz), dtype = torch.long, device = xyz.device), torch.full((len(xyz),), float('inf'), device = xyz.device)
     d = [(x[:, i] - x[:, j]).norm(dim = -1) for x in xyz.split(chunk_size)]
     return torch.cat([(c < cutoff).sum(-1) for c in d]), torch.cat([c.min(-1).values for c in d])
+
+
+def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.0, rounds = 3, pairs = None):
+    """Moves side chains and ring shapes out of steric clashes: in each conformer with heavy-atom clashes, every pendant torsion that moves one atom of a clashing pair is set to whichever of its current value and the three staggered rotamers (60°, 180°, -60°) leaves the fewest clashes, and then every residue with several ring-shape variants that moves an atom of a clashing pair is set to whichever variant leaves the fewest.
+    Moves are tried one at a time, for all clashing conformers at once, for a few rounds. A move is kept only when it strictly lowers its conformer's clash count, so clash-free conformers keep their side chains and dominant ring shapes. Plain side chains are tried before pendants that carry a linked branch (C4-C5 of an O5-linked furanose, say), which move that whole branch, and ring shapes, which move the residue and everything beyond it, come last.
+    Args:
+        plan (dict): Output of compile_glycan.
+        torsions (torch.Tensor): [B, L, 3] glycosidic torsions in radians, as for build_coordinates.
+        pendants (torch.Tensor, optional): [B, P] starting pendant torsions in radians; defaults to each fragment's own.
+        puckers (torch.Tensor, optional): [B, R] long, starting ring-shape variants, as for build_coordinates; defaults to the dominant shapes.
+        cutoff (float): Clash distance in Å, as for find_clashes.
+        rounds (int): Passes over the pendants and residues involved in clashes.
+        pairs (dict, optional): A precomputed get_neighbor_pairs(plan, heavy_only = True) result, to reuse across calls.
+    Returns:
+        tuple: ([B, P] pendant torsions in radians, [B, R] long ring-shape variants), to pass to build_coordinates as pendants and puckers.
+    """
+    T, B, L, dev = plan['tensors'], torsions.shape[0], len(plan['links']), torsions.device
+    pend = T['pendant_default'].to(device = dev, dtype = torsions.dtype).expand(B, -1).clone() if pendants is None else pendants.clone()
+    puck = torch.zeros(B, len(plan['residues']), dtype = torch.long, device = dev) if puckers is None else puckers.to(dev).clone()
+    if not B:
+        return pend, puck
+    pairs = get_neighbor_pairs(plan, heavy_only = True) if pairs is None else pairs
+    body = T['point_body']
+    under, branch = torch.zeros(len(plan['pendants']), plan['n_bodies'], dtype = torch.bool), []
+    for lv in T['levels']:
+        for kind, anchor in (('pendant', 'c'), ('link', 'ox')):
+            if kind in lv:
+                child = lv[kind]['child']
+                under[:, child] |= under[:, body[lv[kind][anchor]]]
+                if kind == 'pendant':
+                    free = lv[kind]['src'] >= 3 * L
+                    under[lv[kind]['src'][free] - 3 * L, child[free]] = True
+                else:
+                    branch.extend(child.tolist())
+    flip = (under[:, body[pairs['i']]] ^ under[:, body[pairs['j']]]).to(dev)
+    beyond = torch.eye(len(plan['residues']), dtype = torch.bool)
+    for r in range(1, len(plan['residues'])):
+        beyond[plan['residues'][r]['parent']] |= beyond[r]
+    atom_res = torch.tensor(plan['atom_res'])
+    ring = ((beyond[:, atom_res[pairs['i']]] | beyond[:, atom_res[pairs['j']]]) & torch.tensor([n > 1 for n in plan['n_variants']])[:, None]).to(dev)
+    carries = under[:, branch].any(1).tolist() if branch else [False] * len(plan['pendants'])
+    i, j = pairs['i'].to(dev), pairs['j'].to(dev)
+    stagger = torch.tensor(np.radians([60.0, 180.0, -60.0]), device = dev, dtype = torsions.dtype)
+    for _ in range(rounds):
+        xyz = build_coordinates(plan, torsions, pend, puck)
+        clash = (xyz[:, i] - xyz[:, j]).norm(dim = -1) < cutoff
+        bad = torch.nonzero(clash.any(1)).flatten()
+        if not len(bad):
+            break
+        moved = False
+        moves = [(pend, k, stagger) for k in sorted(torch.nonzero((flip & clash[bad].any(0)).any(1)).flatten().tolist(), key = lambda k: carries[k])]
+        moves += [(puck, r, torch.arange(plan['n_variants'][r], device = dev)) for r in torch.nonzero((ring & clash[bad].any(0)).any(1)).flatten().tolist()]
+        for state, k, values in moves:
+            cand = torch.cat([state[bad, k:k + 1], values.expand(len(bad), -1)], 1)
+            m = cand.shape[1]
+            trial = [pend[bad].repeat(m, 1), puck[bad].repeat(m, 1)]
+            trial[state is puck][:, k] = cand.T.reshape(-1)
+            xyz = build_coordinates(plan, torsions[bad].repeat(m, 1, 1), *trial)
+            best = find_clashes(plan, xyz, cutoff, pairs = pairs)[0].reshape(m, -1).argmin(0)
+            state[bad, k] = cand[torch.arange(len(bad), device = dev), best]
+            moved = moved or bool((best > 0).any())
+        if not moved:
+            break
+    return pend, puck
