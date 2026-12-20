@@ -35,7 +35,7 @@ from scipy.spatial.distance import cdist
 vc.default_palette('aura')
 NON_MONO = {'SO3', 'ACX', 'MEX', 'PCX'}
 BETA = {'GlcNAc', 'Glc', 'Xyl'}
-C2_PATTERN = 'NGC|SIA|SLB|NGE|4CD|0CU|1CU|1CD|FRU|5N6|PKM|0KN|0bA|0JA|0PD|KDO|0KO'
+C2_PATTERN = 'NGC|SIA|SLB|NGE|4CD|0CU|1CU|1CD|FRU|5N6|PKM|0KN|0bA|0JA|0PD|KDO|0KO|0CD|0PU|0bB|0JB|0SB|8SB'
 CUSTOM_PDB = {k: map_dict[k].split('(')[0] for k in map_dict if any(mod in k for mod in NON_MONO)}
 _C1_REDUCING = ['GlcNAc', 'GalNAc', 'Glc', 'Rha', 'Man', 'Gal', 'Fuc', 'Xyl', 'GlcA', 'GlcNS', 'GlcNAc6S', 'Alt',
                 'GlcNS6S', 'GlcNS3S6S', 'L-Gul', 'IdoA', '2-4-diacetimido-2-4-6-trideoxyhexose', 'D-Araf',
@@ -51,6 +51,8 @@ fallback_path = this_dir / 'GlycoShape.zip'
 json_path = this_dir / "20260929_GLYCOSHAPE.json"
 with open(json_path) as f:
     glycoshape_mirror = json.load(f)
+# Newest GlycoShape snapshot first (the older one has string fields or components_search), entries without clusters last
+_mirror_newest_first = sorted(glycoshape_mirror.items(), key = lambda item: (not item[1]["clusters"], isinstance(item[1].get("length"), str) or "components_search" in item[1]))
 
 
 def _default_stereo(glycan, stereo):
@@ -406,7 +408,7 @@ def get_glycoshape_glycans(fresh = False):
 
 
 def download_from_glycoshape(IUPAC):
-    """Downloads PDB files for a given IUPAC sequence from the GlycoShape database.
+    """Downloads PDB files for a given IUPAC sequence from the GlycoShape database, replacing any cluster files already in its folder and keeping the download's metadata, with its cluster frequencies, as glycoshape.json.
     Args:
         IUPAC (str): IUPAC-formatted glycan sequence to download.
     Returns:
@@ -419,7 +421,7 @@ def download_from_glycoshape(IUPAC):
     base_path = get_global_path() if global_path is None else global_path
     outpath = base_path / IUPAC_clean
     gly_id = None
-    for key, entry in glycoshape_mirror.items():
+    for key, entry in _mirror_newest_first:
         if entry.get('iupac') == IUPAC or entry.get('iupac') == IUPAC_clean:
             gly_id = key
             break
@@ -437,6 +439,11 @@ def download_from_glycoshape(IUPAC):
         with zipfile.ZipFile(zip_path, 'r') as zip_ref:
             zip_ref.extractall(tmpdir)
         new_format_files = list(Path(tmpdir).rglob("PDB/*.pdb"))
+        if new_format_files or any(Path(tmpdir).rglob("*.PDB.pdb")):
+            for stale in list(outpath.glob("cluster*_*.pdb")) + list(outpath.glob("glycoshape.json")):
+                stale.unlink()
+            if (Path(tmpdir) / "data.json").is_file():
+                shutil.copy(str(Path(tmpdir) / "data.json"), str(outpath / "glycoshape.json"))
         if new_format_files:
             for pdb_file in new_format_files:
                 stereo = pdb_file.stem
@@ -612,7 +619,7 @@ def inter_structure_variability_table(glycan, stereo = None, mode = 'standard', 
     mean_values = np.mean(values_array, axis = 0)
     deviations = np.abs(values_array - mean_values)
     if mode == 'weighted':
-        weights = np.array(get_all_clusters_frequency(fresh = fresh).get(glycan, [100.0]) if isinstance(glycan, str) else [100.0]) / 100
+        weights = np.array(get_cluster_frequencies(glycan, my_path = my_path) if isinstance(glycan, str) else [100.0]) / 100
         weights = [1.0] * len(dfs) if len(weights) != len(dfs) else weights
         result = np.average(deviations, weights = weights, axis = 0)
     elif mode == 'amplify':
@@ -651,7 +658,7 @@ def inter_structure_torsion_variability(glycan, stereo = None, mode = 'standard'
     psi_values = np.array([[table[table['linkage'] == link]['psi'].iloc[0] if len(table[table['linkage'] == link]) > 0 else np.nan for link in linkages] for table in torsion_tables])
     omega_raw = [[table[table['linkage'] == link]['omega'].iloc[0] if len(table[table['linkage'] == link]) > 0 else np.nan for link in linkages] for table in torsion_tables]
     omega_values = np.array([[val if val is not None else np.nan for val in row] for row in omega_raw])
-    weights = np.array(get_all_clusters_frequency(fresh = fresh).get(glycan, [100.0]), dtype = float) if mode == 'weighted' else np.ones(len(torsion_tables))
+    weights = np.array(get_cluster_frequencies(glycan, my_path = my_path), dtype = float) if mode == 'weighted' else np.ones(len(torsion_tables))
     weights = weights if len(weights) == len(torsion_tables) else np.ones(len(torsion_tables))
 
     def circular_std(angles):
@@ -751,7 +758,7 @@ def inter_structure_frequency_table(glycan, stereo = None, threshold = 5, my_pat
     if len(dfs) < 1:
         return pd.DataFrame()
     if mode == 'weighted':
-        weights = np.array(get_all_clusters_frequency(fresh = fresh).get(glycan, [100.0]) if isinstance(glycan, str) else [100.0])
+        weights = np.array(get_cluster_frequencies(glycan, my_path = my_path) if isinstance(glycan, str) else [100.0])
         weights = [1.0] * len(dfs) if len(weights) != len(dfs) else weights
         return pd.DataFrame(np.average([df.values < threshold for df in dfs], weights = weights, axis = 0), columns = dfs[0].columns, index = dfs[0].columns)
     # Sum up the thresholded DataFrames to create the final DataFrame
@@ -1178,7 +1185,7 @@ def get_example_pdb(glycan, stereo = None, rng = None, my_path = None):
         rng = Random(42)
     stereo = _default_stereo(glycan, stereo)
     matching_pdbs = fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
-    cluster_frequencies = get_all_clusters_frequency().get(glycan, [100.0])
+    cluster_frequencies = get_cluster_frequencies(glycan, my_path = my_path)
     weights = cluster_frequencies if len(cluster_frequencies) == len(matching_pdbs) else None
     return rng.choices(matching_pdbs, weights = weights)[0]
 
@@ -1256,14 +1263,39 @@ def multi_glycan_monosaccharide_preference_structure(glycan, monosaccharide, ste
     _finish(fig, filepath)
 
 
+def _cluster_weights(clusters):
+    """Turns a GlycoShape clusters dict into frequencies in percent by cluster index; an unclustered glycan counts as one cluster."""
+    return [100.0] if list(clusters.values()) == ['None'] else list(clusters.values())
+
+
+def get_cluster_frequencies(glycan, my_path = None):
+    """Returns the cluster frequencies that belong to a glycan's cached GlycoShape structures.
+    Args:
+        glycan (str): IUPAC glycan sequence.
+        my_path (str, optional): Custom path to the glycan's PDB folder.
+    Returns:
+        list: Frequencies in percent by cluster index, from the glycoshape.json that download_from_glycoshape keeps with the structures, else from the newest mirror entry, else [100.0].
+    """
+    saved = ((original_path if global_path is None else global_path) / glycan if my_path is None else Path(my_path)) / "glycoshape.json"
+    if saved.is_file():
+        with open(saved) as f:
+            clusters = json.load(f).get("archetype", {}).get("clusters")
+        if clusters:
+            return _cluster_weights(clusters)
+    return next((_cluster_weights(entry["clusters"]) for key, entry in _mirror_newest_first if entry["iupac"] == glycan), [100.0])
+
+
 def get_all_clusters_frequency(fresh = False):
     """Extracts frequency data for all glycan clusters from GlycoShape.
     Args:
-        fresh (bool): Kept for compatibility; GlycoShape no longer offers a bulk export, so frequencies always come from the bundled mirror.
+        fresh (bool): Kept for compatibility; GlycoShape no longer offers a bulk export, so frequencies come from the bundled mirror and from downloaded structures.
     Returns:
-        dict: Dictionary mapping IUPAC sequences to cluster frequency lists, from the first mirror entry per sequence (the one download_from_glycoshape fetches).
+        dict: Dictionary mapping IUPAC sequences to cluster frequency lists as get_cluster_frequencies gives them: a cached folder's glycoshape.json first, so weights match the downloaded files, otherwise the newest mirror entry per sequence (the one download_from_glycoshape fetches).
     """
-    return {value["iupac"]: [100.0] if list(value["clusters"].values()) == ['None'] else list(value["clusters"].values()) for value in reversed(glycoshape_mirror.values())}
+    freqs = {entry["iupac"]: _cluster_weights(entry["clusters"]) for key, entry in reversed(_mirror_newest_first)}
+    for saved in (original_path if global_path is None else global_path).glob("*/glycoshape.json"):
+        freqs[saved.parent.name] = get_cluster_frequencies(saved.parent.name)
+    return freqs
 
 
 def glycan_cluster_pattern(threshold = 70, mute = False, fresh = False) :
@@ -1315,7 +1347,7 @@ def get_sasa_table(glycan, stereo = None, my_path = None, fresh = False):
     if len(df) < 1:
         return pd.DataFrame(columns = ['Monosaccharide_id', 'Monosaccharide', 'SASA', 'Standard Deviation', 'Coefficient of Variation'])
     if not is_single_pdb:
-        weights = np.array(get_all_clusters_frequency(fresh=fresh).get(glycan, [100.0])) / 100
+        weights = np.array(get_cluster_frequencies(glycan, my_path = my_path)) / 100
         weights = np.tile(weights, 2) if len(weights) != len(pdb_files) else weights
         weights = [1.0] * len(pdb_files) if len(weights) != len(pdb_files) else weights
     else:
@@ -2052,7 +2084,7 @@ def get_linkage_conformations(glycan, stereo = None, my_path = None, fresh = Fal
     """
     stereo = _default_stereo(glycan, stereo)
     pdbs = fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
-    weights = np.array(get_all_clusters_frequency(fresh = fresh).get(glycan, [100.0]), dtype = float)
+    weights = np.array(get_cluster_frequencies(glycan, my_path = my_path), dtype = float)
     weights = weights if len(weights) == len(pdbs) else np.ones(len(pdbs))
     tables = []
     for pdb, w in zip(pdbs, weights):
@@ -2435,7 +2467,7 @@ def get_hydrogen_bonds(glycan, stereo = None, my_path = None, fresh = False, dis
     stereo = _default_stereo(glycan, stereo)
     keys = ['donor_residue', 'donor', 'donor_atom', 'acceptor_residue', 'acceptor', 'acceptor_atom']
     pdbs = fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
-    weights = np.array(get_all_clusters_frequency(fresh = fresh).get(glycan, [100.0]), dtype = float)
+    weights = np.array(get_cluster_frequencies(glycan, my_path = my_path), dtype = float)
     weights = weights if len(weights) == len(pdbs) else np.ones(len(pdbs))
     bonds, total = [], 0
     for c, (pdb, w) in enumerate(zip(pdbs, weights)):

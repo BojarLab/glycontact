@@ -637,8 +637,8 @@ def get_neighbor_pairs(plan, exclude = 3, heavy_only = False):
     g = nx.Graph()
     g.add_nodes_from(range(n))
     g.add_edges_from(plan['bonds'])
-    sep = np.full((n, n), exclude + 1)
-    for i, lengths in nx.all_pairs_shortest_path_length(g, cutoff = exclude):
+    sep = np.full((n, n), max(exclude, 3) + 1)
+    for i, lengths in nx.all_pairs_shortest_path_length(g, cutoff = max(exclude, 3)):
         sep[i, list(lengths)] = list(lengths.values())
     body = plan['tensors']['point_body'].numpy()
     keep = np.triu(body[:, None] != body[None], 1) & (sep > exclude)

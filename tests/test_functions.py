@@ -180,6 +180,37 @@ def test_get_all_clusters_frequency():
     assert isinstance(result, dict)
 
 
+def test_get_cluster_frequencies_newest_snapshot(tmp_path):
+    with patch('glycontact.process.global_path', tmp_path):
+        assert get_cluster_frequencies("Gal(b1-4)Glc") == [57.49, 31.04, 4.32, 3.95, 3.2]
+        assert get_all_clusters_frequency()["Gal(b1-4)Glc"] == [57.49, 31.04, 4.32, 3.95, 3.2]
+
+
+def test_get_cluster_frequencies_downloaded_metadata(tmp_path):
+    import json
+    (tmp_path / "Gal(b1-4)Glc").mkdir()
+    (tmp_path / "Gal(b1-4)Glc" / "glycoshape.json").write_text(json.dumps({"archetype": {"clusters": {"Cluster 0": 60.0, "Cluster 1": 40.0}}}))
+    with patch('glycontact.process.global_path', tmp_path):
+        assert get_cluster_frequencies("Gal(b1-4)Glc") == [60.0, 40.0]
+        assert get_all_clusters_frequency()["Gal(b1-4)Glc"] == [60.0, 40.0]
+
+
+def test_download_from_glycoshape_replaces_clusters(tmp_path):
+    import io, json, zipfile
+    folder = tmp_path / "Gal(b1-4)Glc"
+    folder.mkdir()
+    for k in range(4):
+        (folder / f"cluster{k}_alpha.pdb").write_text("stale")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("data.json", json.dumps({"archetype": {"clusters": {"Cluster 0": 70.0, "Cluster 1": 30.0}}}))
+        z.writestr("PDB/alpha.pdb", "MODEL        1\nATOM      1  C1  GLC X   2       0.000   0.000   0.000  1.00  0.00           C\nENDMDL\nMODEL        2\nATOM      1  C1  GLC X   2       1.000   0.000   0.000  1.00  0.00           C\nENDMDL\n")
+    with patch('glycontact.process.global_path', tmp_path), patch('requests.get', return_value = MagicMock(content = buf.getvalue())):
+        download_from_glycoshape("Gal(b1-4)Glc")
+        assert sorted(p.name for p in folder.iterdir()) == ["cluster0_alpha.pdb", "cluster1_alpha.pdb", "glycoshape.json"]
+        assert get_cluster_frequencies("Gal(b1-4)Glc") == [70.0, 30.0]
+
+
 def test_glycan_cluster_pattern():
     major, minor = glycan_cluster_pattern(threshold=70, mute=True)
     assert isinstance(major, list)
@@ -1252,3 +1283,13 @@ def test_choose_rotamers():
     assert pendants.shape == default.shape and puckers.shape == (32, len(plan['residues']))
     assert (after <= before).all() and after.sum() < before.sum() and (puckers != 0).any()
     assert torch.equal(pendants[before == 0], default[before == 0]) and not puckers[before == 0].any()
+
+
+@needs_torch
+def test_get_neighbor_pairs_flags_14():
+    from glycontact.builder import compile_glycan, get_neighbor_pairs
+    plan = compile_glycan("Gal(b1-4)Glc")
+    g = nx.Graph(plan['bonds'])
+    pairs = get_neighbor_pairs(plan, exclude = 2)
+    sep = [nx.shortest_path_length(g, i, j) for i, j in zip(pairs['i'].tolist(), pairs['j'].tolist())]
+    assert min(sep) == 3 and pairs['is_14'].tolist() == [s == 3 for s in sep] and not all(pairs['is_14'].tolist())
