@@ -106,11 +106,12 @@ def graph2pyg(g, weight, iupac, conformer, libr = lib):
     )
 
 
-def create_dataset(fresh: bool = True, splits: list[float] = [0.8, 0.2]):
+def create_dataset(fresh: bool = True, splits: list[float] = [0.8, 0.2], seed: int = 42):
     """Create a dataset of PyTorch Geometric Data objects from the structure graphs of glycans.
     Args:
         fresh (bool): If True, fetches the latest data. If False, uses cached data.
         splits (list): A list of two or three floats representing the train-test split ratios.
+        seed (int): Seed for the order in which the glycans are handed to DataSAIL, which fixes the split.
     Returns:
         tuple: A tuple containing the training and testing datasets.
     """
@@ -161,13 +162,15 @@ def create_dataset(fresh: bool = True, splits: list[float] = [0.8, 0.2]):
             "Please install from: https://github.com/kalininalab/DataSAIL"
         )
     names = ["train", "test"] if len(splits) == 2 else ["train", "val", "test"]
+    # DataSAIL keeps the input order on its first run, so the alphabetical folder order would give each split one contiguous block of glycans.
+    order = [str(d) for d in np.random.default_rng(seed).permutation(list(data.keys()))]
     e_splits, _, _ = datasail(
         techniques = ["I1e"],
         names = names,
         splits = splits,
         e_type = "O",
-        e_data = [(d, d) for d in data.keys()],
-        e_weights = {d: len(c) for d, c in data.items()},
+        e_data = [(d, d) for d in order],
+        e_weights = {d: len(data[d]) for d in order},
     )
     # Create the training(, validation) and testing datasets.
     train, val, test = [], [], []

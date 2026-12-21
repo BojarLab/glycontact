@@ -526,6 +526,27 @@ def test_sample_angle_returns_scalar():
   assert -180.0 <= result.item() <= 180.0
 
 
+@needs_learning
+def test_create_dataset_split_is_shuffled_and_seeded(tmp_path):
+  pytest.importorskip("datasail")
+  from glycontact.learning import create_dataset
+  names = [f"Glc{i:03d}" for i in range(60)]
+  for n in names:
+    (tmp_path / n).mkdir()
+    (tmp_path / n / "cluster0_alpha.pdb").write_text("")
+  with patch("glycontact.learning.get_global_path", return_value = tmp_path), \
+       patch("glycontact.learning.get_all_clusters_frequency", return_value = {}), \
+       patch("glycontact.learning.get_all_structure_graphs", side_effect = lambda iupac, stereo, libr: [(tmp_path / iupac / "cluster0_alpha.pdb", iupac)]), \
+       patch("glycontact.learning.graph2pyg", side_effect = lambda graph, weight, iupac, conformer: MagicMock(weight = weight, iupac = iupac)):
+    first = create_dataset(fresh = False, splits = [0.8, 0.2], seed = 1)
+    again = create_dataset(fresh = False, splits = [0.8, 0.2], seed = 1)
+  test = sorted(p.iupac for p, _ in first[1])
+  assert test == sorted(p.iupac for p, _ in again[1])
+  ranks = [names.index(n) for n in test]
+  assert 0 < len(test) < len(names)
+  assert max(ranks) - min(ranks) + 1 > len(ranks)
+
+
 # ── visualize.py ─────────────────────────────────────────────────────────────
 
 import imageio
