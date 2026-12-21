@@ -460,6 +460,7 @@ def compile_glycan(glycan, stereo = None):
                 add_atom(r, out, rr['code'], a, el, core, xyz[:, idx[a]])
         if r == 0 and root_link is not None:
             add_atom(r, out, rr['code'], f"O{root_link['position']}", 'O', core, o1v)
+            bonds.append((point[(out, f['anomeric'])], point[(out, f"O{root_link['position']}")]))
         if rr['parent'] is not None:
             bonds.append((point[(rr['parent'] + 2, f"O{rr['position']}")], point[(out, f['anomeric'])]))
         for j in f['joints']:
