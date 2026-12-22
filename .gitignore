@@ -13,6 +13,10 @@ __pycache__/
 glycans_pdb/
 ./glycontact/*.tar
 
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
 
 # But allow them in documentation directories
 !README_files/*.svg

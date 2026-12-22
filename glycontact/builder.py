@@ -488,10 +488,11 @@ def compile_glycan(glycan, stereo = None):
                 raise ValueError(f"No {kind} substituent in the fragment library for {rr['name']}")
             sub = lib['substituents'][kind]
             nxt = _next_carbon(n, f['atoms'])
-            if any((r + 2, x) not in point for x in (f'O{n}', f'C{n}', f'C{nxt}')):
+            o = f'O{n}' if (r + 2, f'O{n}') in point else f'O{n}A'  # a uronic acid's C6 carboxylate is O6A/O6B, and a 6-O-methyl ester sits on O6A, the joint's reference atom
+            if any((r + 2, x) not in point for x in (o, f'C{n}', f'C{nxt}')):
                 raise ValueError(f"{rr['name']} has no O{n}/C{n}/C{nxt} for its {kind} substituent")
-            a, b, c = point[(r + 2, f'C{nxt}')], point[(r + 2, f'C{n}')], point[(r + 2, f'O{n}')]
-            child = add_pendant(a, b, c, sub['bond'], sub['angle'], sub['value'].get(str(n), sub['value_default']), None, {'residue': r, 'kind': 'substituent', 'atoms': [f'C{nxt}', f'C{n}', f'O{n}', sub['head']]})
+            a, b, c = point[(r + 2, f'C{nxt}')], point[(r + 2, f'C{n}')], point[(r + 2, o)]
+            child = add_pendant(a, b, c, sub['bond'], sub['angle'], sub['value'].get(str(n), sub['value_default']), None, {'residue': r, 'kind': 'substituent', 'atoms': [f'C{nxt}', f'C{n}', o, sub['head']]})
             out = n_sugar
             n_sugar += 1
             for x, el, p in zip(sub['atoms'], sub['elements'], sub['xyz']):
