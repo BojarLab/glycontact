@@ -40,6 +40,7 @@ ml = [
     "torch>=2.0.0,<2.16",  # torch 2.16 has no torch.jit.script, which torch-geometric 2.8.1 calls on import
     "torch-geometric>=2.3.0",
 ]
+fragments = ["rdkit>=2023.3.1"]
 
 [project.urls]
 Homepage = "https://github.com/BojarLab/glycontact"

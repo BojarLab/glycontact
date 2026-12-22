@@ -2051,10 +2051,12 @@ def get_glycosidic_torsions(df_or_glycan, interaction_dict_or_pdb_path = None):
             else:
                 o5_name = 'O5'
                 c1_name = 'C1'  # Normal C1 for other residues
-        coords_phi = [xyz[(donor_res, o5_name)], xyz[(donor_res, c1_name)], xyz[(acceptor_res, f'O{pos}')], xyz[(acceptor_res, f'C{pos}')]]
         has_c6 = (acceptor_res, 'C6') in xyz
         next_c = pos + 1 if (pos < 6 and has_c6) or (pos < 5 and not has_c6) else pos - 1
-        coords_psi = [coords_phi[1], coords_phi[2], coords_phi[3], xyz[(acceptor_res, f'C{next_c}')]]
+        backbone = [xyz.get(k) for k in ((donor_res, o5_name), (donor_res, c1_name), (acceptor_res, f'O{pos}'), (acceptor_res, f'C{pos}'), (acceptor_res, f'C{next_c}'))]
+        if any(p is None for p in backbone):  # an experimental structure may leave an atom unmodelled, which costs this linkage and not every other linkage of the structure
+            continue
+        coords_phi, coords_psi = backbone[:4], backbone[1:]
         # Calculate omega angle for 1/2-6 linkages
         if pos == 6:
             coords_omega = [coords_phi[2], coords_phi[3], xyz[(acceptor_res, 'C5')], xyz[(acceptor_res, 'O5')]] if (acceptor_res, 'C5') in xyz and (acceptor_res, 'O5') in xyz else []

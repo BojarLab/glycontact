@@ -85,7 +85,7 @@ def graph2pyg(g, weight, iupac, conformer, libr = lib):
     """
     x, y = [], []
     for n in range(len(g.nodes)):
-        x.append(libr.get(g.nodes[n]["string_labels"], 0))
+        x.append(libr.get(g.nodes[n]["string_labels"], len(libr)))  # the embedding row the models keep spare for an unknown token; index 0 is the real token 0dHex
         y.append(labels := node2y(g.nodes[n]))
         if labels is None:  # Skip if all labels are zero, i.e., the graph is invalid or broken
             return None

@@ -200,7 +200,11 @@ def build_fragment_library(my_path = None, filepath = None, max_variants = 3):
         if not ring_o or not ring_c:
             continue
         chir = np.array([np.sign(np.linalg.det(np.stack([i['atoms'][ring_o[0]] - i['atoms'][ac], i['atoms'][ring_c[0]] - i['atoms'][ac], i['o1v'] - i['atoms'][ac]]))) for i in lst])
-        major = 1 if (chir > 0).sum() >= (chir < 0).sum() else -1
+        anomer = map_dict[code].partition('(')[2][:1]
+        stereo = [next((s for s in ('alpha', 'beta') if s in i['src'].rsplit('/', 1)[1]), '') for i in lst]
+        named = np.array([not (anomer and i['acc_code'] == 'ROH' and s and s[0] != anomer) for i, s in zip(lst, stereo)])  # a reducing end carries the same code in the alpha and the beta file, so for a code that sits nowhere else the vote below is a coin flip
+        vote = chir[named] if named.any() else chir
+        major = 1 if (vote > 0).sum() >= (vote < 0).sum() else -1
         n_heavy = len(lst)
         lst = [i for i, c in zip(lst, chir) if c == major]
         dropped[code] = [n_all, n_all - n_heavy, n_heavy - len(lst)]
@@ -333,6 +337,251 @@ def build_fragment_library(my_path = None, filepath = None, max_variants = 3):
     with open(filepath or library_path, 'w') as f:
         json.dump(lib, f, separators = (',', ':'))
     return lib
+
+
+def _series(name):
+    """Whether a residue name is the D or the L enantiomer, from its prefix, else from glycowork's default for that sugar.
+    ENANTIOMER is keyed by bare skeletons, so a derived name is cut back to the longest prefix the table knows: IdoA2S to Ido (L), GlcNAc to Glc (D)."""
+    from glycowork.motif.smiles import ENANTIOMER
+    m = re.search(r'(?:^|-)([DL])-', name)
+    if m:
+        return m.group(1)
+    base = re.sub(r'^[DL]-', '', name)
+    return next((ENANTIOMER[base[:k]] for k in range(len(base), 0, -1) if base[:k] in ENANTIOMER), 'D')
+
+
+def _expected_pucker(name, g, ring, anomeric):
+    """The ring shape a generated fragment has to hold: 4C1 for the D series and 1C4 for the L series, which is what every mined pyranose holds.
+    MMFF in vacuum prefers whichever chair makes the most intramolecular hydrogen bonds, and for alpha-D-allose and 3-deoxy-alpha-D-glucose that is the wrong one. None, for the lowest-energy ring whatever its shape, where no chair applies: a furanose, a ring carrying a double bond or an anhydro bridge, and a ketose, whose ring is numbered from C2."""
+    rings = [r for r in nx.cycle_basis(g) if len(r) > 2]
+    if len(ring) != 6 or anomeric != 'C1' or any(sum(n in r for r in rings) > 1 for n in ring) or any(g.edges[a, b].get('order', 1) > 1 for a in ring for b in ring if g.has_edge(a, b)):
+        return None
+    return '4C1' if _series(name) == 'D' else '1C4'
+
+
+def _is_acetyl(g, el, c):
+    """True for the two carbons of an N-acetyl group, which are named off their nitrogen instead of being numbered along the chain."""
+    return (any(el[m] == 'N' for m in g[c]) and any(el[m] == 'O' and g.degree(m) == 1 for m in g[c])) or \
+           (all(el[m] in ('C', 'H') for m in g[c]) and any(_is_acetyl(g, el, m) for m in g[c] if el[m] == 'C'))
+
+
+def _name_atoms(g):
+    """Names every atom of a monosaccharide as GLYCAM does, perceived from its bond graph, as (names, ring, anomeric carbon, ring oxygen, glycosidic oxygen).
+    The ring is the smallest one holding a carbon with both a ring oxygen and a second oxygen; its carbons are numbered from that one away from the ring oxygen, the exocyclic chain carries the numbering on (C6 of a hexose, C7 to C9 of a sialic acid), and a ketose numbers the carbon hanging off the anomeric centre C1. Oxygens and nitrogens take their carbon's number, a carboxylate is O<n>A and O<n>B, an N-acetyl is C<n>N, O<n>N and CME (C<n>M where a residue carries two), and hydrogens follow their heavy atom: H<n>, H<n>1 and H<n>2 on a methylene, H<n>O on a hydroxyl, H<n>N on a nitrogen, H1M to H3M on an acetyl methyl."""
+    el = nx.get_node_attributes(g, 'el')
+    anomeric = ring = None
+    for r in sorted((r for r in nx.cycle_basis(g) if any(el[n] == 'O' for n in r)), key = len):
+        for n in r:
+            if el[n] == 'C' and sum(el[m] == 'O' for m in g[n]) >= 2 and any(el[m] == 'O' and m in r for m in g[n]):
+                ring, anomeric = r, n
+                break
+        if ring is not None:
+            break
+    if ring is None:
+        raise ValueError('no ring carrying an anomeric carbon')
+    ring_o = next(m for m in g[anomeric] if el[m] == 'O' and m in ring)
+    anomeric_o = next(m for m in g[anomeric] if el[m] == 'O' and m not in ring)
+    exo = [m for m in g[anomeric] if el[m] == 'C' and m not in ring]
+    name, prev, cur = {}, ring_o, anomeric
+    for i in range(len(ring)):
+        if el[cur] != 'C':
+            break
+        name[cur] = f'C{(2 if exo else 1) + i}'
+        nxt = next((m for m in g[cur] if m in ring and m != prev and el[m] == 'C'), None)
+        if nxt is None:
+            break
+        prev, cur = cur, nxt
+    last, tail = max(int(v[1:]) for v in name.values()), [n for n in g[cur] if el[n] == 'C' and n not in name]
+    while tail:
+        last += 1
+        name[tail[0]] = f'C{last}'
+        tail = [n for n in g[tail[0]] if el[n] == 'C' and n not in name and not _is_acetyl(g, el, n)]
+    if exo:
+        name[exo[0]] = 'C1'
+    if any(c not in name and not _is_acetyl(g, el, c) for c in g if el[c] == 'C'):
+        raise ValueError('a carbon sits outside the chain')
+    acetyls = sum(1 for m in g if el[m] == 'N' and any(_is_acetyl(g, el, k) for k in g[m] if el[k] == 'C'))
+    for c in [n for n in g if el[n] == 'C' and n in name]:
+        n = name[c][1:]
+        oxygens = [m for m in g[c] if el[m] == 'O' and m not in (ring_o, anomeric_o) and m not in name]
+        if len(oxygens) == 2 and all(all(el[k] in 'HO' for k in g[m] if k != c) for m in oxygens):
+            for suffix, m in zip('AB', sorted(oxygens, key = lambda m: -g.degree(m))):
+                name[m] = f'O{n}{suffix}'
+        else:
+            for m in oxygens:
+                name[m] = f'O{n}'
+        for m in [m for m in g[c] if el[m] == 'N' and m not in name]:
+            name[m] = f'N{n}'
+            for k in [k for k in g[m] if el[k] == 'C' and k != c]:
+                name[k] = f'C{n}N'
+                for j in g[k]:
+                    if j != m and el[j] == 'O':
+                        name[j] = f'O{n}N'
+                    elif j != m and el[j] == 'C':
+                        name[j] = 'CME' if acetyls < 2 else f'C{n}M'
+        for m in [m for m in g[c] if el[m] in ('F', 'Cl', 'Br', 'I') and m not in name]:
+            name[m] = f'{el[m].upper()}{n}'
+        for m in [m for m in g[c] if el[m] == 'S' and m not in name]:
+            name[m] = 'S1'
+            for i, j in enumerate(sorted(k for k in g[m] if el[k] == 'O' and k not in name)):
+                name[j] = f'O{i + 1}S'
+    name[ring_o] = f'O{max(int(name[m][1:]) for m in ring if m in name and el[m] == "C")}'
+    name[anomeric_o] = f'O{name[anomeric][1:]}'
+    for heavy in [n for n in g if el[n] != 'H' and n in name]:
+        hydrogens, base = sorted(m for m in g[heavy] if el[m] == 'H'), name[heavy]
+        for i, h in enumerate(hydrogens):
+            if el[heavy] == 'O':
+                name[h] = f'H{base[1:]}O'
+            elif el[heavy] == 'N':
+                name[h] = f'H{base[1:]}N' + ('' if i == 0 else str(i + 1))
+            elif base == 'CME':
+                name[h] = f'H{i + 1}M'
+            elif re.fullmatch(r'C\dM', base):
+                name[h] = f'H{i + 1}M{base[1]}'
+            else:
+                name[h] = f'H{base[1:]}' + ('' if len(hydrogens) == 1 else str(i + 1))
+    if len(set(name.values())) != len(name):
+        raise ValueError('two atoms took the same name')
+    return name, ring, anomeric, ring_o, anomeric_o
+
+
+def _donor_side(g):
+    """The donor residue of an embedded disaccharide and its glycosidic oxygen, which is the O1v of the fragment the donor becomes."""
+    el = nx.get_node_attributes(g, 'el')
+    in_ring = {n for r in nx.cycle_basis(g) for n in r}
+    for o in [n for n in g if el[n] == 'O' and n not in in_ring and sum(el[m] == 'C' for m in g[n]) == 2]:
+        for c in [m for m in g[o] if el[m] == 'C']:
+            if any(el[k] == 'O' and k in in_ring for k in g[c]):
+                h = g.copy()
+                h.remove_node(o)
+                return nx.node_connected_component(h, c), o
+    raise ValueError('no glycosidic bridge')
+
+
+def _embed(name, anomer, n, seed):
+    """Embeds the residue in 3D as the donor of a disaccharide, which is how glycowork states an anomer, lowest MMFF energy first, as (energy, bond graph) pairs.
+    The acceptor is dropped again in smiles_fragment; it is there so that the anomeric configuration and the direction of the glycosidic oxygen come from a real linkage rather than from a free hydroxyl."""
+    try:
+        from rdkit import Chem, RDLogger
+        from rdkit.Chem import AllChem
+    except ImportError:
+        raise ImportError('building a fragment from SMILES needs rdkit: pip install rdkit')
+    from glycowork.motif.processing import IUPAC_to_SMILES
+    RDLogger.DisableLog('rdApp.*')
+    smiles = next((s for s in (IUPAC_to_SMILES([f'{name}({anomer}{tail}'])[0] for tail in ('1-4)Glc', '2-3)Gal', '2-6)Gal', '1-3)Gal')) if s), None)
+    if smiles is None:
+        raise ValueError(f'glycowork writes no SMILES for {name}({anomer}')
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    p = AllChem.ETKDGv3()
+    p.randomSeed, p.pruneRmsThresh, p.numThreads = seed, 0.25, 0
+    AllChem.EmbedMultipleConfs(mol, n, p)
+    out = []
+    for cid, (failed, energy) in enumerate(AllChem.MMFFOptimizeMoleculeConfs(mol, numThreads = 0, maxIters = 2000)):
+        if failed:
+            continue
+        conf, g = mol.GetConformer(cid), nx.Graph()
+        for a in mol.GetAtoms():
+            g.add_node(a.GetIdx(), el = a.GetSymbol(), xyz = np.array(conf.GetAtomPosition(a.GetIdx())))
+        for b in mol.GetBonds():
+            g.add_edge(b.GetBeginAtomIdx(), b.GetEndAtomIdx(), order = b.GetBondTypeAsDouble())
+        out.append((energy, g))
+    return smiles, sorted(out, key = lambda x: x[0])
+
+
+def _residue_code(name, anomer, taken):
+    """A three-character residue code for a generated fragment: the one glycowork knows, else a free token, since a PDB ATOM line gives the code three columns."""
+    hits = [k for k, v in map_dict.items() if v == f'{name}({anomer}' and len(k) == 3 and k not in taken and not (re.fullmatch(r'[0-9A-Za-z]{2}[AB]', k) and k[-1].lower() != anomer)]
+    if hits:
+        return sorted(hits)[0]
+    base = re.sub(r'[^A-Za-z0-9]', '', name).upper()
+    free = (c for i in range(len(base)) for j in range(i + 1, len(base)) for c in [base[i] + base[j] + anomer.upper()] if c not in map_dict and c not in taken)
+    return next(free, next(c for c in (f'{base[:1]}{d}{anomer.upper()}' for d in '0123456789') if c not in map_dict and c not in taken))
+
+
+def smiles_fragment(name, anomer, pucker = 'auto', n = 200, seed = 0xf00d, taken = ()):
+    """Builds one rigid fragment from glycowork's SMILES for residues the PDB cache does not hold, in the format build_fragment_library writes.
+    The residue is embedded as a disaccharide donor, named as GLYCAM names it, stripped of the acceptor and of a carboxylic acid proton, and stored in the same frame, so compile_glycan cannot tell it from a mined fragment. Its 'n' is 0, which keeps it behind every mined fragment in the index of get_fragment_library, and its 'src' names the SMILES.
+    Args:
+        name (str): Residue as glycowork writes it, e.g. 'GlcN', 'Manf' or '3,6-Anhydro-L-Gal'.
+        anomer (str): 'a' or 'b'.
+        pucker (str, optional): Ring shape to insist on, e.g. '4C1'; 'auto' asks _expected_pucker, None takes the lowest-energy ring.
+        n (int): Conformers embedded.
+        seed (int): Seed of the embedding, so a library can be rebuilt exactly.
+        taken (iterable): Residue codes already in use.
+    Returns:
+        dict: One entry for the library's 'fragments'.
+    """
+    smiles, embeddings = _embed(name, anomer, n, seed)
+    picked = None
+    for energy, whole in embeddings:
+        try:
+            side, o1 = _donor_side(whole)
+            g = whole.subgraph(side | {o1}).copy()
+            names, ring, ac, ring_o, _ = _name_atoms(g)
+        except (ValueError, StopIteration):
+            continue
+        xyz = nx.get_node_attributes(g, 'xyz')
+        df = pd.DataFrame([{'residue_number': 1, 'monosaccharide': name, 'IUPAC': name, 'atom_name': names[k], 'x': v[0], 'y': v[1], 'z': v[2]} for k, v in xyz.items()])
+        try:
+            conformation = calculate_ring_pucker(df, 1)['conformation']
+        except (ValueError, KeyError, IndexError):
+            conformation = 'Unknown'
+        want = _expected_pucker(name, g, ring, names[ac]) if pucker == 'auto' else pucker
+        if want is None or conformation == want:
+            picked = (energy, g, names, ring, ac, ring_o, o1, conformation)
+            break
+    if picked is None:
+        raise ValueError(f'no embedding of {name}({anomer} holds the ring shape it needs')
+    energy, g, names, ring, ac, ring_o, o1, conformation = picked
+    xyz = nx.get_node_attributes(g, 'xyz')
+    acid = {k for k in g if g.nodes[k]['el'] == 'H' and any(re.fullmatch(r'O\d[AB]', names[m]) for m in g[k])}
+    keep = [k for k in g if k != o1 and k not in acid and not (g.nodes[k]['el'] == 'H' and o1 in g[k])]
+    order = sorted(keep, key = lambda k: (names[k] != names[ac], names[k]))
+    atoms = [names[k] for k in order]
+    frame = _frame(xyz[ac], xyz[o1], xyz[ring_o])
+    local = {names[k]: (xyz[k] - xyz[ac]) @ frame for k in order}
+    bonds = _bond_graph({names[k]: xyz[k] for k in keep})
+    ring_names = sorted(names[k] for k in ring)
+    joints = _exocyclic_joints(bonds, ring_names)
+    code = _residue_code(name, anomer, taken)
+    neighbor = min((m for m in g[ac] if m in ring and g.nodes[m]['el'] == 'C'), key = lambda m: names[m])
+    return {'code': code, 'codes': [code], 'iupac': f'{name}({anomer}', 'n': 0, 'anomeric': names[ac], 'ring_o': names[ring_o], 'ring': ring_names,
+            'chirality': int(np.sign(np.linalg.det(np.stack([xyz[ring_o] - xyz[ac], xyz[neighbor] - xyz[ac], xyz[o1] - xyz[ac]])))),
+            'atoms': atoms, 'elements': [_element(a) for a in atoms], 'bonds': sorted(sorted(b) for b in bonds.edges),
+            'h_on': {a: sorted(h for h in bonds[a] if _element(h) == 'H') for a in atoms if _element(a) == 'O'},
+            'joints': [{'atoms': j[:4], 'body': j[4], 'value': round(_dihedral(*[local[a] for a in j[:4]]), 2), 'linked': {}} for j in joints],
+            'ring_rmsd': [0.0, 0.0, 0.0], 'smiles': smiles, 'energy': round(float(energy), 2),
+            'variants': [{'n': 1, 'conformation': conformation, 'src': f'rdkit:{smiles}', 'o1v': np.round((xyz[o1] - xyz[ac]) @ frame, 4).tolist(),
+                          'xyz': np.round(np.array([local[a] for a in atoms]), 4).tolist()}]}
+
+
+def extend_fragment_library(names, filepath = None, out = None, n = 200, seed = 0xf00d):
+    """Adds generated fragments for the residues a library has no fragment for, and writes it out.
+    A residue and anomer the library already covers is left alone, mined geometry included, so this only ever fills gaps.
+    Args:
+        names (list): Residues to add, each 'Name' for both anomers or 'Name:a' for one.
+        filepath (str, optional): Library to extend; defaults to the bundled one.
+        out (str, optional): Where to write; defaults to filepath.
+        n (int): Conformers embedded per residue.
+        seed (int): Seed of the embedding.
+    Returns:
+        dict: The library as written, and a list of what could not be built.
+    """
+    lib, failed = get_fragment_library(filepath or library_path), []
+    for spec in names:
+        name, _, anomers = spec.partition(':')
+        for anomer in (anomers or 'ab'):
+            if (name, anomer) in lib['index']:
+                continue
+            try:
+                frag = smiles_fragment(name, anomer, n = n, seed = seed, taken = set(lib['fragments']))
+                lib['fragments'][frag['code']] = frag
+                lib['index'][(name, anomer)] = frag['code']
+            except (ValueError, ImportError, KeyError) as exc:
+                failed.append((f'{name}({anomer}', str(exc)))
+    with open(out or filepath or library_path, 'w') as f:
+        json.dump({k: v for k, v in lib.items() if k != 'index'}, f, separators = (',', ':'))
+    return lib, failed
 
 
 def get_fragment_library(filepath = None):
@@ -719,7 +968,7 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
                     branch.extend(child.tolist())
     flip = (under[:, body[pairs['i']]] ^ under[:, body[pairs['j']]]).to(dev)
     beyond = torch.eye(len(plan['residues']), dtype = torch.bool)
-    for r in range(1, len(plan['residues'])):
+    for r in reversed(range(1, len(plan['residues']))):  # from the leaves inward, so a residue reaches every ancestor and not just its parent
         beyond[plan['residues'][r]['parent']] |= beyond[r]
     atom_res = torch.tensor(plan['atom_res'])
     ring = ((beyond[:, atom_res[pairs['i']]] | beyond[:, atom_res[pairs['j']]]) & torch.tensor([n > 1 for n in plan['n_variants']])[:, None]).to(dev)
@@ -728,21 +977,26 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
     stagger = torch.tensor(np.radians([60.0, 180.0, -60.0]), device = dev, dtype = torsions.dtype)
     for _ in range(rounds):
         xyz = build_coordinates(plan, torsions, pend, puck)
-        clash = (xyz[:, i] - xyz[:, j]).norm(dim = -1) < cutoff
-        bad = torch.nonzero(clash.any(1)).flatten()
-        if not len(bad):
+        clash = neighbor_list(xyz, pairs, cutoff).any(0)
+        if not clash.any():
             break
         moved = False
-        moves = [(pend, k, stagger) for k in sorted(torch.nonzero((flip & clash[bad].any(0)).any(1)).flatten().tolist(), key = lambda k: carries[k])]
-        moves += [(puck, r, torch.arange(plan['n_variants'][r], device = dev)) for r in torch.nonzero((ring & clash[bad].any(0)).any(1)).flatten().tolist()]
-        for state, k, values in moves:
-            cand = torch.cat([state[bad, k:k + 1], values.expand(len(bad), -1)], 1)
+        moves = [(pend, k, stagger, flip[k]) for k in sorted(torch.nonzero((flip & clash).any(1)).flatten().tolist(), key = lambda k: carries[k])]
+        moves += [(puck, r, torch.arange(plan['n_variants'][r], device = dev), ring[r]) for r in torch.nonzero((ring & clash).any(1)).flatten().tolist()]
+        for state, k, values, moving in moves:
+            sub = {'i': i[moving], 'j': j[moving]}  # the only distances the move changes, so the conformers without a clash among them keep their value and the rest are compared on these pairs alone
+            hit = torch.nonzero(neighbor_list(xyz, sub, cutoff).any(1)).flatten()
+            if not len(hit):
+                continue
+            cand = torch.cat([state[hit, k:k + 1], values.expand(len(hit), -1)], 1)
             m = cand.shape[1]
-            trial = [pend[bad].repeat(m, 1), puck[bad].repeat(m, 1)]
+            trial = [pend[hit].repeat(m, 1), puck[hit].repeat(m, 1)]
             trial[state is puck][:, k] = cand.T.reshape(-1)
-            xyz = build_coordinates(plan, torsions[bad].repeat(m, 1, 1), *trial)
-            best = find_clashes(plan, xyz, cutoff, pairs = pairs)[0].reshape(m, -1).argmin(0)
-            state[bad, k] = cand[torch.arange(len(bad), device = dev), best]
+            built = build_coordinates(plan, torsions[hit].repeat(m, 1, 1), *trial)
+            best = find_clashes(plan, built, cutoff, pairs = sub)[0].reshape(m, -1).argmin(0)
+            pick = torch.arange(len(hit), device = dev)
+            state[hit, k] = cand[pick, best]
+            xyz[hit] = built.reshape(m, len(hit), -1, 3)[best, pick]
             moved = moved or bool((best > 0).any())
         if not moved:
             break
