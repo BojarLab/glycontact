@@ -220,6 +220,14 @@ def build_fragment_library(my_path = None, filepath = None, max_variants = 3):
         full = max(sets, key = lambda s: (len(s), sets[s]))
         cand = [i for i in lst if frozenset(i['atoms']) == full]
         g = _bond_graph(cand[0]['atoms'])
+        for o in sorted(a for a in full if _element(a) == 'O' and len(g[a]) == 1 and next(iter(g[a])) in ring):  # a hydroxyl that carries a linkage in every file has no hydrogen anywhere, so it gets one, trans to the ring
+            c = next(iter(g[o]))
+            b = next(a for a in ring if a in g[c])
+            for i in cand:
+                b0, c0, o0 = [torch.tensor(i['atoms'][a]) for a in (b, c, o)]
+                i['atoms'] = dict(i['atoms'], **{f'H{o[1:]}O': _nerf(b0, c0, o0, torch.tensor(0.96), torch.tensor(np.radians(108.5)), torch.tensor(np.pi)).numpy()})
+            full |= {f'H{o[1:]}O'}
+        g = _bond_graph(cand[0]['atoms'])
         joints = _exocyclic_joints(g, ring)
         pendant = {a for j in joints for a in j[4]}
         core = sorted(a for a in key[2] if a not in pendant)
@@ -622,12 +630,13 @@ def _resolve_monosaccharide(label, anomer, is_root, lib):
 
 
 @rescue_glycans
-def compile_glycan(glycan, stereo = None):
+def compile_glycan(glycan, stereo = None, flexible = False):
     """Turns a glycan sequence into a reusable build plan for build_coordinates.
     Residues are rigid fragments from the library, taken in breadth-first order from the reducing end, and linkages follow their donors; a linkage to the reducing end's own anomeric oxygen (sucrose, trehalose) takes the place of the aglycone. Every rotatable exocyclic carbon-carbon bond (hydroxymethyl groups, the glycerol chain of sialic acids, carboxylates) is a pendant torsion; a hydroxymethyl whose O6 carries a linkage turns with that linkage's omega, and all others are free inputs that default to the fragment's own value. Sulfate, methyl, acetyl, and phosphocholine modifications become substituent bodies on their oxygen, and the reducing end carries a hydroxyl or, for 1Me, a methyl aglycone.
     Args:
         glycan (str): IUPAC glycan sequence.
         stereo (str, optional): 'alpha' or 'beta' at the reducing end; defaults as elsewhere in glycontact.
+        flexible (bool): Also free the parts whose stiffness distorts phi and psi: every hydroxyl and every amine or amide becomes a pendant torsion (kinds 'hydroxyl' and 'amide'), and every linkage oxygen a body of its own, so that build_coordinates can bend the linkages.
     Returns:
         dict: Build plan with 'residues', 'links', 'pendants', per-atom lists ('atom_name', 'element', 'residue_number', 'resname'), 'bonds', and the tensors build_coordinates needs.
     """
@@ -695,13 +704,28 @@ def compile_glycan(glycan, stereo = None):
             if any((p + 2, a) not in point for a in (f'O{pos}', f'C{pos}', f'C{nxt}')):
                 raise ValueError(f"{res[p]['name']} has no O{pos}/C{pos}/C{nxt} for the {links[l]['label']} linkage of {glycan}")
             ox = point[(p + 2, f'O{pos}')]
+            if flexible:
+                depth.append(depth[atoms[ox]['body']] + 1)
+                joints.append({'kind': 'seat', 'child': len(depth) - 1, 'body': atoms[ox]['body'], 'ox': ox, 'cn': point[(p + 2, f'C{nxt}')], 'cx': point[(p + 2, f'C{pos}')], 'link': l})
+                atoms[ox]['body'] = len(depth) - 1
             core = add_body([ox, point[(p + 2, f'C{pos}')], point[(p + 2, f'C{nxt}')]])
             ref = xyz[:, idx[f['ring_o']]]
             theta = lib['theta'].get(f"{rr['fragment']}|{res[p]['fragment']}|O{pos}", [lib['theta_default'][f['anomeric']]])[0]
             joints.append({'kind': 'link', 'child': core, 'donor': r, 'cn': point[(p + 2, f'C{nxt}')], 'cx': point[(p + 2, f'C{pos}')], 'ox': ox,
                            'b_co1': np.linalg.norm(o1v, axis = 1), 'b_ref': np.linalg.norm(ref, axis = 1), 'a_ref': np.array([np.radians(_angle(o, np.zeros(3), q)) for o, q in zip(o1v, ref)]),
                            'theta': np.radians(theta), 'phi': 3 * l, 'psi': 3 * l + 1})
-        body_of = {a: j for j in f['joints'] for a in j['body']}
+        free = []
+        if flexible:
+            for o in sorted((a for a, el in zip(f['atoms'], f['elements']) if el == 'N' or (el == 'O' and len(f['h_on'].get(a, [])) == 1)), key = lambda a: a[0]):  # nitrogens first, since an amide may carry a hydroxyl
+                mol = nx.Graph(f['bonds'])
+                c = f'C{o[1:]}' if f'C{o[1:]}' in mol[o] else next(a for a in mol[o] if a[0] == 'C')
+                a = next(a for a in mol[c] if a != o and _element(a) != 'H')
+                mol.remove_node(c)
+                turn = [x for x in f['atoms'] if x != o and x in nx.node_connected_component(mol, o)]
+                if turn and not set(turn) & set(f['ring']) and not set(turn) <= drop[r]:
+                    quad = [a, c, o, min(turn, key = lambda x: _element(x) == 'H')]
+                    free.append({'atoms': quad, 'body': turn, 'value': _dihedral(*[xyz[0][idx[x]] for x in quad]), 'linked': {}, 'kind': 'hydroxyl' if o[0] == 'O' else 'amide'})
+        body_of = {a: j for j in f['joints'] + free for a in j['body']}
         key = '+'.join(sorted({f"O{l['position']}" for l in links if l['acceptor'] == r} & {a for a in body_of if a.startswith('O')}))
         rr['pendant_key'] = key
         for a, el in zip(f['atoms'], f['elements']):
@@ -712,13 +736,13 @@ def compile_glycan(glycan, stereo = None):
             bonds.append((point[(out, f['anomeric'])], point[(out, f"O{root_link['position']}")]))
         if rr['parent'] is not None:
             bonds.append((point[(rr['parent'] + 2, f"O{rr['position']}")], point[(out, f['anomeric'])]))
-        for j in f['joints']:
+        for j in f['joints'] + free:
             v0, (_, pb, pc, pd) = xyz[0], [idx[x] for x in j['atoms']]
             F = _frame(v0[pc], v0[pd], v0[pb])
             src = 3 * o6_link[r] + 2 if r in o6_link and j['atoms'] == ['O5', 'C5', 'C6', 'O6'] else None
-            child = add_pendant(*[point[(out, x)] for x in j['atoms'][:3]], float(np.linalg.norm(v0[pd] - v0[pc])), _angle(v0[pb], v0[pc], v0[pd]), j['linked'].get(key, [j['value']])[0], src, {'residue': r, 'kind': 'exocyclic', 'atoms': j['atoms']})
+            child = add_pendant(*[point[(out, x)] for x in j['atoms'][:3]], float(np.linalg.norm(v0[pd] - v0[pc])), _angle(v0[pb], v0[pc], v0[pd]), j['linked'].get(key, [j['value']])[0], src, {'residue': r, 'kind': j.get('kind', 'exocyclic'), 'atoms': j['atoms']})
             for x in j['body']:
-                if x not in drop[r]:
+                if x not in drop[r] and body_of[x] is j:
                     add_atom(r, out, rr['code'], x, f['elements'][idx[x]], child, np.repeat(((v0[idx[x]] - v0[pc]) @ F)[None], V, 0))
         bonds.extend((point[(out, x)], point[(out, y)]) for x, y in f['bonds'] if (out, x) in point and (out, y) in point)
         if rr['aglycone'] is not None:
@@ -752,6 +776,9 @@ def compile_glycan(glycan, stereo = None):
         lv = {}
         pend = [j for j in joints if j['kind'] == 'pendant' and depth[j['child']] == d]
         link = [j for j in joints if j['kind'] == 'link' and depth[j['child']] == d]
+        seat = [j for j in joints if j['kind'] == 'seat' and depth[j['child']] == d]
+        if seat:
+            lv['seat'] = {k: torch.tensor([j[k] for j in seat]) for k in ('child', 'body', 'ox', 'cn', 'cx', 'link')}
         if pend:
             lv['pendant'] = {k: torch.tensor(np.array([j[k] for j in pend])) for k in ('child', 'a', 'b', 'c', 'bond', 'angle', 'src')}
         if link:
@@ -787,7 +814,7 @@ def build_coordinates(plan, torsions, pendants = None, puckers = None):
     The only sequential loop runs over the depth of the kinematic tree; each level places every conformer's bodies at that depth in one batched step. Glycosidic torsions follow get_glycosidic_torsions exactly: phi over (ring O', C1', Ox, Cx), psi over (C1', Ox, Cx, Cx±1), and omega over (O6, C6, C5, O5).
     Args:
         plan (dict): Output of compile_glycan.
-        torsions (torch.Tensor): [B, L, 3] phi, psi, and omega in radians, in plan['links'] order; omega is read only for linkages to O6.
+        torsions (torch.Tensor): [B, L, 3] phi, psi, and omega in radians, in plan['links'] order; omega is read only for linkages to O6. For a flexible plan it may be [B, L, 7], where the last four bend the linkage away from its fragments' geometry, in radians and without changing phi or psi: the angles C1'-Ox-Cx and O5'-C1'-Ox, the angle Cx±1-Cx-Ox, and the tilt of Ox out of the plane of that last angle (which shifts omega, so leave it at 0 for linkages to O6).
         pendants (torch.Tensor, optional): [B, P] free pendant torsions of plan['pendants'] in radians; defaults to each fragment's own.
         puckers (torch.Tensor, optional): [B, R] long, the ring-shape variant of each residue (see plan['puckers']); defaults to the dominant shape.
     Returns:
@@ -796,7 +823,8 @@ def build_coordinates(plan, torsions, pendants = None, puckers = None):
     T = plan['tensors']
     B, dev, dt = torsions.shape[0], torsions.device, torsions.dtype
     cast = lambda x: x.to(device = dev, dtype = dt)
-    tv = torch.cat([torsions.reshape(B, -1), cast(T['pendant_default']).expand(B, -1) if pendants is None else pendants], 1)
+    bend = torsions[..., 3:] if torsions.shape[-1] > 3 else torch.zeros(B, len(plan['links']), 4, device = dev, dtype = dt)
+    tv = torch.cat([torsions[..., :3].reshape(B, -1), cast(T['pendant_default']).expand(B, -1) if pendants is None else pendants], 1)
     local = cast(T['local'])
     if puckers is None:
         local = local[0].expand(B, -1, -1)
@@ -809,6 +837,14 @@ def build_coordinates(plan, torsions, pendants = None, puckers = None):
     R[:, 0] = torch.eye(3, device = dev, dtype = dt)
     place = lambda p: torch.einsum('bkij,bkj->bki', R[:, body[p]], local[:, p]) + t[:, body[p]]
     for lv in T['levels']:
+        if 'seat' in lv:
+            q = {k: v.to(dev) for k, v in lv['seat'].items()}
+            R[:, q['child']], t[:, q['child']] = R[:, q['body']], t[:, q['body']]
+            cn, cx, ox = place(q['cn']), place(q['cx']), place(q['ox'])
+            v, (a, b) = torch.nn.functional.normalize(ox - cx, dim = -1), bend[:, q['link'], 2:, None].unbind(2)
+            u = torch.nn.functional.normalize(torch.cross(cn - cx, v, dim = -1), dim = -1)
+            v = (v * torch.cos(a) + torch.cross(u, v, dim = -1) * torch.sin(a)) * torch.cos(b) - u * torch.sin(b)
+            t[:, q['child']] = t[:, q['body']] + cx + v * (cast(q['bond'])[:, :1] if 'bond' in q else (ox - cx).norm(dim = -1, keepdim = True)) - ox
         if 'pendant' in lv:
             q = {k: v.to(dev) for k, v in lv['pendant'].items()}
             a, b, c = place(q['a']), place(q['b']), place(q['c'])
@@ -819,9 +855,12 @@ def build_coordinates(plan, torsions, pendants = None, puckers = None):
             q = {k: v.to(dev) for k, v in lv['link'].items()}
             sel = (lambda x: cast(x)[:, 0]) if puckers is None else (lambda x: cast(x)[torch.arange(len(q['donor']), device = dev), puckers[:, q['donor']]])
             cn, cx, ox = place(q['cn']), place(q['cx']), place(q['ox'])
-            c1 = _nerf(cn, cx, ox, sel(q['b_co1']), cast(q['theta']), tv[:, q['psi']])
+            open_o, open_c = bend[:, q['psi'] // 3, :2].unbind(-1)
+            c1 = _nerf(cn, cx, ox, sel(q['b_co1']), cast(q['theta']) + open_o, tv[:, q['psi']])
             ref = _nerf(cx, ox, c1, sel(q['b_ref']), sel(q['a_ref']), tv[:, q['phi']])
-            R[:, q['child']] = _frames(c1, ox, ref)
+            x, y, z = _frames(c1, ox, ref).unbind(-1)
+            c, s = torch.cos(open_c)[..., None], torch.sin(open_c)[..., None]
+            R[:, q['child']] = torch.stack([c * x + s * y, c * y - s * x, z], -1)
             t[:, q['child']] = c1
     return torch.einsum('bnij,bnj->bni', R[:, body], local) + t[:, body]
 
@@ -957,6 +996,8 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
     body = T['point_body']
     under, branch = torch.zeros(len(plan['pendants']), plan['n_bodies'], dtype = torch.bool), []
     for lv in T['levels']:
+        if 'seat' in lv:
+            under[:, lv['seat']['child']] |= under[:, lv['seat']['body']]
         for kind, anchor in (('pendant', 'c'), ('link', 'ox')):
             if kind in lv:
                 child = lv[kind]['child']

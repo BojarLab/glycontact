@@ -1314,3 +1314,33 @@ def test_get_neighbor_pairs_flags_14():
     pairs = get_neighbor_pairs(plan, exclude = 2)
     sep = [nx.shortest_path_length(g, i, j) for i, j in zip(pairs['i'].tolist(), pairs['j'].tolist())]
     assert min(sep) == 3 and pairs['is_14'].tolist() == [s == 3 for s in sep] and not all(pairs['is_14'].tolist())
+
+
+@needs_torch
+def test_build_coordinates_flexible():
+    from glycontact.builder import compile_glycan, build_coordinates
+    rigid, plan = compile_glycan("Neu5Ac(a2-6)Gal(b1-4)GlcNAc"), compile_glycan("Neu5Ac(a2-6)Gal(b1-4)GlcNAc", flexible = True)
+    atoms, rigid_atoms = [list(zip(p['residue_number'], p['atom_name'])) for p in (plan, rigid)]
+    assert {'hydroxyl', 'amide'} <= {p['kind'] for p in plan['pendants']}
+    torch.manual_seed(0)
+    torsions = torch.rand(8, len(plan['links']), 3, dtype = torch.float64) * 2 * np.pi - np.pi
+    straight = build_coordinates(plan, torsions)
+    assert torch.allclose(straight[:, [atoms.index(a) for a in rigid_atoms]], build_coordinates(rigid, torsions), atol = 1e-8)
+    bent = build_coordinates(plan, torch.cat([torsions, torch.tensor([0.05, -0.03, 0.04, 0.0]).double().expand(8, len(plan['links']), 4)], -1))
+    def angle(xyz, *trio):
+        a, b, c = [xyz[:, atoms.index(t)] for t in trio]
+        return torch.acos(torch.nn.functional.cosine_similarity(a - b, c - b, dim = -1))
+    for trio, bend in (([(3, 'C1'), (2, 'O4'), (2, 'C4')], 0.05), ([(3, 'O5'), (3, 'C1'), (2, 'O4')], -0.03), ([(2, 'C5'), (2, 'C4'), (2, 'O4')], 0.04)):
+        assert torch.allclose(angle(bent, *trio) - angle(straight, *trio), torch.full((8,), bend, dtype = torch.float64), atol = 1e-6)
+
+
+@needs_torch
+def test_fragment_library_hydroxyls():
+    from glycontact.builder import get_fragment_library
+    bare = []
+    for f in get_fragment_library()['fragments'].values():
+        for o in [a for a, e in zip(f['atoms'], f['elements']) if e == 'O']:
+            near = [x for b in f['bonds'] if o in b for x in b if x != o]
+            if len(near) == 1 and near[0] in f['ring']:
+                bare.append((f['iupac'], o))
+    assert not bare
