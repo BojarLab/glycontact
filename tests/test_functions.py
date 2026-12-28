@@ -1120,6 +1120,25 @@ def test_complex_dict_serializer_round_trip(tmp_path):
     assert out_d == {'x': 1}
     assert list(out_df.columns) == ['a', 'b']
 
+def test_df_to_pdb_content_four_character_atom_name(tmp_path):
+    df = pd.DataFrame({'atom_number': [1], 'atom_name': ['H2N2'], 'monosaccharide': ['GCS'], 'residue_number': [2],
+                       'x': [1.], 'y': [2.], 'z': [3.], 'occupancy': [1.], 'temperature_factor': [0.], 'element': ['H']})
+    p = tmp_path / "wide.pdb"
+    p.write_text(df_to_pdb_content(df))
+    result = extract_3D_coordinates(str(p))
+    assert result['atom_name'].tolist() == ['H2N2']
+    assert result['monosaccharide'].tolist() == ['GCS']
+
+def test_extract_3D_coordinates_blank_chain(tmp_path):
+    p = tmp_path / "blank.pdb"
+    p.write_text("ATOM      1  C1  MAN     1       1.000   2.000   3.000  1.00  0.00           C")
+    result = extract_3D_coordinates(str(p))
+    assert result['chain_id'].tolist() == ['']
+
+def test_series_enantiomer():
+    from glycontact.process import _series
+    assert [_series(n) for n in ('Ara', 'Araf', 'IdoA2S', 'Fuc', 'Gal', 'GlcNAc', 'D-Rha', 'L-Gal')] == ['L', 'L', 'L', 'L', 'D', 'D', 'D', 'L']
+
 def test_extract_3D_coordinates_nmr_model_relabel(tmp_path):
     base = "ATOM      {n}  C1  MAN A   1       {x}.000   2.000   3.000  1.00  0.00           C"
     pdb = "\n".join(["MODEL        1", base.format(n=1, x=1), "ENDMDL",
@@ -1144,6 +1163,13 @@ def test_make_monosaccharide_contact_table_binary():
                        'x': [0., 1., 5.], 'y': [0., 0., 0.], 'z': [0., 0., 0.]})
     result = make_monosaccharide_contact_table(df, threshold=10, mode='binary')
     assert set(np.unique(result.values)) <= {0., 1.}
+
+def test_process_interactions_anomeric_carbon_from_geometry():
+    df = pd.DataFrame({'residue_number': [1, 1, 2], 'monosaccharide': ['SIA', 'SIA', 'GAL'],
+                       'atom_name': ['C1', 'C2', 'O3'], 'x': [0., 3., 4.4], 'y': [0., 0., 0.], 'z': [0., 0., 0.]})
+    with patch('glycontact.process.C2_PATTERN', 'ZZZ'):
+        result = process_interactions(df)
+    assert result.iloc[0]['Atom'] == '1_SIA_C2'
 
 def test_process_interactions_roh_branch():
     df = pd.DataFrame({'residue_number': [1, 2], 'monosaccharide': ['ROH', 'MAN'],

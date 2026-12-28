@@ -11,7 +11,7 @@ from scipy.optimize import minimize
 from glycowork.motif.processing import canonicalize_iupac
 from glycontact.process import (get_annotation, map_dict, C2_PATTERN, extract_3D_coordinates,
                                 extract_glycan_coords, get_example_pdb, get_glycoshape_IUPAC,
-                                get_global_path, global_path, unilectin_data)
+                                get_global_path, global_path, unilectin_data, _series)
 
 
 def get_binding_pocket(glycan, pdb_path, binding_monosaccharide = None, cutoff = 4.0, all_atoms = True, filepath = ''):
@@ -339,7 +339,7 @@ def get_glycan_sequences_from_pdb(pdb_file):
         if link_carbon not in res1_data['atoms']:
             continue
         c_coord = res1_data['atoms'][link_carbon]
-        is_l_sugar = mono_name.startswith('L-') or mono_name.startswith('l') or 'Fuc' in mono_name or 'Rha' in mono_name
+        is_l_sugar = _series(mono_name) == 'L'
         hits = np.flatnonzero((np.linalg.norm(o_coords - c_coord, axis = 1) < 1.6) & (o_idx != i))
         for j in hits[np.unique(o_idx[hits], return_index = True)[1]]:
             coord = o_coords[j]

@@ -7,7 +7,7 @@ import pandas as pd
 import networkx as nx
 from glycowork.motif.processing import canonicalize_iupac, rescue_glycans, PDB_TO_IUPAC as map_dict
 from glycowork.motif.graph import glycan_to_nxGraph
-from glycontact.process import get_global_path, calculate_ring_pucker, _default_stereo, NON_MONO
+from glycontact.process import get_global_path, calculate_ring_pucker, _default_stereo, NON_MONO, _series
 
 try:
     import torch
@@ -345,17 +345,6 @@ def build_fragment_library(my_path = None, filepath = None, max_variants = 3):
     with open(filepath or library_path, 'w') as f:
         json.dump(lib, f, separators = (',', ':'))
     return lib
-
-
-def _series(name):
-    """Whether a residue name is the D or the L enantiomer, from its prefix, else from glycowork's default for that sugar.
-    ENANTIOMER is keyed by bare skeletons, so a derived name is cut back to the longest prefix the table knows: IdoA2S to Ido (L), GlcNAc to Glc (D)."""
-    from glycowork.motif.smiles import ENANTIOMER
-    m = re.search(r'(?:^|-)([DL])-', name)
-    if m:
-        return m.group(1)
-    base = re.sub(r'^[DL]-', '', name)
-    return next((ENANTIOMER[base[:k]] for k in range(len(base), 0, -1) if base[:k] in ENANTIOMER), 'D')
 
 
 def _expected_pucker(name, g, ring, anomeric):

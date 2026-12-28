@@ -9,7 +9,7 @@ import datetime
 import tempfile
 from collections import Counter, defaultdict
 from itertools import combinations
-import subprocess
+from functools import lru_cache
 import json
 # requests loads in the functions that download, as it costs half a second of import glycontact
 import shutil
@@ -28,7 +28,6 @@ from glycowork.motif.processing import canonicalize_iupac, rescue_glycans, min_p
 from glycowork.motif.regex import preprocess_pattern, compile_component, trace_matches
 from glycowork.motif.smiles import glycan_to_smiles
 from glycowork.motif.tokenization import stemify_glycan, map_to_basic
-import mdtraj as md
 from scipy.spatial.distance import cdist
 
 # Aura unless the user chose another palette with viscose.set_palette, before or after importing this
@@ -514,6 +513,7 @@ def extract_3D_coordinates(pdb_file):
     for col in ['x', 'y', 'z', 'occupancy', 'temperature_factor']:
         out[col] = pd.to_numeric(out[col], errors = 'coerce')
     out = out.dropna(subset = ['x', 'y', 'z'])
+    out['chain_id'] = out['chain_id'].fillna('')  # a blank chain column, as GlycoShape writes it, would otherwise make every (chain_id, residue_number) key unequal to itself
     return out[out.monosaccharide.isin(permitted)].reset_index(drop = True)
 
 
@@ -790,9 +790,14 @@ def process_interactions(coordinates_df):
     """
     # First check if we only have one monosaccharide
     unique_residues = coordinates_df['residue_number'].nunique()
-    is_c2 = coordinates_df['monosaccharide'].str.contains(C2_PATTERN, na = False)
-    carbon_mask = ((~is_c2) & (coordinates_df['atom_name'] == 'C1')) | (is_c2 & (coordinates_df['atom_name'] == 'C2'))
     oxygen_mask = coordinates_df['atom_name'].isin({'O1', 'O2', 'O3', 'O4', 'O5', 'O6', 'O8', 'O9', 'S1'})
+    # The anomeric carbon is the one bonded to an oxygen of another residue, which holds for ketoses whose residue code C2_PATTERN does not list; the name decides only a residue that carries no linkage
+    is_c2 = coordinates_df['monosaccharide'].str.contains(C2_PATTERN, na = False)
+    candidates = coordinates_df['atom_name'].isin({'C1', 'C2'})
+    cand, oxy = coordinates_df[candidates], coordinates_df[oxygen_mask]
+    linked = (cdist(cand[['x', 'y', 'z']].values, oxy[['x', 'y', 'z']].values) < 1.75) & (cand['residue_number'].values[:, None] != oxy['residue_number'].values)
+    anomeric = dict(zip(cand['residue_number'].values[linked.any(1)], cand['atom_name'].values[linked.any(1)]))
+    carbon_mask = candidates & coordinates_df['residue_number'].map(anomeric).fillna(pd.Series(np.where(is_c2, 'C2', 'C1'), index = coordinates_df.index)).eq(coordinates_df['atom_name'])
     carbons = coordinates_df[carbon_mask]
     oxygens = coordinates_df[oxygen_mask]
     c_coords = carbons[['x', 'y', 'z']].values
@@ -1041,6 +1046,13 @@ def get_annotation(glycan, pdb_file, threshold = 3.5):
     """
     if isinstance(pdb_file, tuple):
         return pdb_file
+    stat = os.stat(pdb_file)
+    return _annotate(glycan, str(pdb_file), threshold if isinstance(threshold, (int, float)) else tuple(threshold), stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize = 256)
+def _annotate(glycan, pdb_file, threshold, mtime, size):
+    """The body of get_annotation, memoized since one structure graph annotates every conformer two or three times over. The file's mtime and size are part of the key and unused otherwise, so a rewritten PDB is read again; a repeat call hands back the same objects, so do not modify them in place."""
     n_glycan = 'Man(b1-4)GlcNAc(b1-4)' in glycan or 'Man(b1-4)[Fuc(a1-3)]GlcNAc' in glycan
     furanose_end = glycan.endswith('f')
     d_end = glycan[glycan.rfind('-')-1] == "D"
@@ -1333,6 +1345,7 @@ def get_sasa_table(glycan, stereo = None, my_path = None, fresh = False):
     Returns:
         pd.DataFrame: Table with SASA values and statistics for each monosaccharide.
     """
+    import mdtraj as md
     is_single_pdb = my_path is not None and Path(my_path).suffix != ''
     stereo = _default_stereo(glycan, stereo)
     if my_path is None:
@@ -1546,6 +1559,7 @@ def compute_merge_SASA_flexibility(glycan, mode = 'weighted', stereo = None, my_
     Returns:
         pd.DataFrame: Combined table with SASA and flexibility (as RMSF) metrics.
     """
+    import mdtraj as md
     stereo = _default_stereo(glycan, stereo)
     sasa = get_sasa_table(glycan, stereo = stereo, my_path = my_path)
     if my_path is not None and Path(my_path).suffix != '':
@@ -1955,6 +1969,17 @@ def calculate_torsion_angle(coords: List[List[float]]) -> float:
     ))
 
 
+def _series(name):
+    """Whether a residue name is the D or the L enantiomer, from its prefix, else from glycowork's default for that sugar.
+    ENANTIOMER is keyed by bare skeletons, so a derived name is cut back to the longest prefix the table knows: IdoA2S to Ido (L), GlcNAc to Glc (D)."""
+    from glycowork.motif.smiles import ENANTIOMER
+    m = re.search(r'(?:^|-)([DL])-', name)
+    if m:
+        return m.group(1)
+    base = re.sub(r'^[DL]-', '', name)
+    return next((ENANTIOMER[base[:k]] for k in range(len(base), 0, -1) if base[:k] in ENANTIOMER), 'D')
+
+
 def _linkage_atoms(xyz, donor_res, acceptor_res, pos):
     """Reads a donor's anomeric carbon and ring oxygen off the geometry of a linkage, which holds for furanoses (ring O4) and ketoses (anomeric C2) that residue names misplace.
     Args:
@@ -2280,7 +2305,7 @@ def df_to_pdb_content(df):
     df['element'] = df['element'].astype(str)
     for row in df.itertuples(index = False):
         # Format each field according to PDB format
-        line = f"{record_type:<6s}{row.atom_number:>5d}  {row.atom_name:<3s} {row.monosaccharide:<4s}X{row.residue_number:>4d}    "
+        line = f"{record_type:<6s}{row.atom_number:>5d} {row.atom_name if len(row.atom_name) > 3 else ' ' + row.atom_name:<4s} {row.monosaccharide:<4s}X{row.residue_number:>4d}    "
         line += f"{row.x:>8.3f}{row.y:>8.3f}{row.z:>8.3f}{row.occupancy:>6.2f}{row.temperature_factor:>6.2f}      SYST {row.element:<2s}"
         pdb_lines.append(line)
         last_atom_number = row.atom_number
