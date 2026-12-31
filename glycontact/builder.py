@@ -90,6 +90,18 @@ def _circular_mode(values, width = 30):
     return _circular_mean(v[np.abs((v - peak + 180) % 360 - 180) < width])
 
 
+def _circular_modes(values, width = 30, floor = 0.05):
+    """Peels the circular modes off the angles (degrees) one at a time, each the circular mean of the values within width of the most populated width-sized bin, and returns [angle, count] per mode, most populated first, stopping once the next holds less than floor of the values."""
+    v, out = np.asarray(values, dtype = float), []
+    while len(v) >= max(5, floor * len(values)):
+        centers = np.arange(-180, 180, width / 2)
+        peak = centers[np.argmax([(np.abs((v - c + 180) % 360 - 180) < width / 2).sum() for c in centers])]
+        take = np.abs((v - peak + 180) % 360 - 180) < width
+        out.append([round(_circular_mean(v[take]), 2), int(take.sum())])
+        v = v[~take]
+    return out
+
+
 def _rmsd_matrix(P, Q):
     """Kabsch RMSD between every structure of P [n, k, 3] and every structure of Q [m, k, 3]."""
     P, Q = P - P.mean(1, keepdims = True), Q - Q.mean(1, keepdims = True)
@@ -272,18 +284,25 @@ def build_fragment_library(my_path = None, filepath = None, max_variants = 3):
                 conformation = 'Unknown'
             variants.append({'n': int(cnt), 'conformation': conformation, 'src': rep['src'], 'o1v': np.round((o1v - rep['atoms'][ac]) @ F, 4).tolist(),
                              'xyz': np.round(np.array([(rep['atoms'][a] - rep['atoms'][ac]) @ F for a in names]), 4).tolist()})
+        want = _expected_pucker(map_dict[code].partition('(')[0], g, ring, ac)
+        order = sorted(range(len(variants)), key = lambda v: variants[v]['conformation'] != want)  # the chair the series requires goes first, so a pyranose's default ring shape does not turn on which chair the cache happens to hold more often
+        variants, dist = [variants[v] for v in order], dist[:, order]
         rep = reps[0]['atoms']
         pendant_o = {a for a in pendant if _element(a) == 'O'}
         for j in joints:
-            by_key = defaultdict(list)
+            by_key, by_md = defaultdict(list), defaultdict(list)
             for i in lst:
                 if all(a in i['atoms'] for a in j[:4]):
-                    by_key['+'.join(sorted(i['linked'] & pendant_o))].append(_dihedral(*[i['atoms'][a] for a in j[:4]]))
+                    k, d = '+'.join(sorted(i['linked'] & pendant_o)), _dihedral(*[i['atoms'][a] for a in j[:4]])
+                    by_key[k].append(d)
+                    if i['src'].rsplit('/', 1)[1].startswith('cluster'):
+                        by_md[k].append(d)
             j.append({k: [round(_circular_mode(v), 2), len(v)] for k, v in by_key.items() if len(v) >= 5})
+            j.append({k: _circular_modes(v) for k, v in by_md.items() if len(v) >= 25})  # a GLYCAM-Web build carries one default per torsion rather than a conformation, so only the MD cluster representatives say how a side chain is distributed
         lib['fragments'][code] = {'code': code, 'codes': [m[0] for m in members], 'iupac': map_dict[code], 'n': len(lst), 'anomeric': ac, 'ring_o': ring_o, 'ring': ring, 'chirality': key[3],
                                   'atoms': names, 'elements': [_element(a) for a in names], 'bonds': sorted(sorted(e) for e in g.edges if e[0] in rep and e[1] in rep),
                                   'h_on': {a: sorted(h for h in g[a] if _element(h) == 'H') for a in names if _element(a) == 'O'},
-                                  'joints': [{'atoms': j[:4], 'body': j[4], 'value': j[5].get('', [round(_dihedral(*[rep[a] for a in j[:4]]), 2)])[0], 'linked': {k: v for k, v in j[5].items() if k}} for j in joints],
+                                  'joints': [{'atoms': j[:4], 'body': j[4], 'value': j[5].get('', [round(_dihedral(*[rep[a] for a in j[:4]]), 2)])[0], 'linked': {k: v for k, v in j[5].items() if k}, 'shares': j[6]} for j in joints],
                                   'ring_rmsd': [round(float(np.median(dist[:, 0])), 3), round(float(np.percentile(dist[:, 0], 95)), 3), round(float((dist[:, 0] > 0.3).mean()), 3)], 'variants': variants}
         code_of.update({m[0]: code for m in members})
         kept[code] = lst
@@ -581,6 +600,36 @@ def extend_fragment_library(names, filepath = None, out = None, n = 200, seed = 
     return lib, failed
 
 
+def apply_crystal_shares(table, filepath = None, out = None, floor = 25, rscc = 0.8, occupancy = 0.9):
+    """Replaces each fragment's free hydroxymethyl rotamer shares with the ones measured across the PDB, and writes the library out.
+    The cache's MD and the crystals agree about most residues but not about glucose, where the MD holds about 70% gg against the crystals' 50% and solution NMR's 40%, so shares taken from the PDB reproduce solution hydroxymethyl couplings and populations much better. Only the free-O6 key is rewritten: a hydroxymethyl whose O6 carries a linkage turns with that linkage's omega and keeps its mined value, as does every fragment the table holds fewer than floor measurements for, and nothing else in the library is touched.
+    Args:
+        table (str): TSV of per-residue PDB measurements, with columns iupac, omega (O5-C5-C6-O6 in degrees), o6_linked, rscc, occupancy and altloc.
+        filepath (str, optional): Library to rewrite; defaults to the bundled one.
+        out (str, optional): Where to write; defaults to filepath.
+        floor (int): Fewest measurements a residue needs before its shares are replaced.
+        rscc (float): Lowest real-space correlation coefficient kept.
+        occupancy (float): Lowest occupancy kept.
+    Returns:
+        dict: The library as written, and a list of (fragment, measurements) for the fragments that took crystal shares.
+    """
+    lib, moved = get_fragment_library(filepath or library_path), []
+    df = pd.read_csv(table, sep = '\t')
+    df = df[(~df['o6_linked'].astype(bool)) & df['omega'].notna() & (df['rscc'].fillna(1) >= rscc) & (df['occupancy'].fillna(1) >= occupancy) & (~df['altloc'].astype(bool))]
+    cry = {name: g['omega'].to_numpy(dtype = float) for name, g in df.groupby(df['iupac'].astype(str).str.split('(').str[0]) if len(g) >= floor}
+    for frag in lib['fragments'].values():
+        vals = cry.get(frag['iupac'].partition('(')[0])
+        if vals is None:
+            continue
+        for j in frag.get('joints', []):
+            if j['atoms'][:4] == ['O5', 'C5', 'C6', 'O6']:
+                j.setdefault('shares', {})[''] = _circular_modes(vals)
+                moved.append((frag['iupac'], len(vals)))
+    with open(out or filepath or library_path, 'w') as f:
+        json.dump({k: v for k, v in lib.items() if k != 'index'}, f, separators = (',', ':'))
+    return lib, moved
+
+
 def get_fragment_library(filepath = None):
     """Loads the rigid-fragment library written by build_fragment_library, cached after the first call.
     Args:
@@ -674,7 +723,7 @@ def compile_glycan(glycan, stereo = None, flexible = False):
     def add_pendant(a, b, c, bond, angle, value, src, info):
         if src is None:
             src = 3 * L + len(pendants)
-            pendants.append(dict(info, default = value))
+            pendants.append(dict({'modes': []}, **info, default = value))
         child = add_body([a, b, c])
         joints.append({'kind': 'pendant', 'child': child, 'a': a, 'b': b, 'c': c, 'bond': bond, 'angle': np.radians(angle), 'src': src})
         return child
@@ -729,7 +778,7 @@ def compile_glycan(glycan, stereo = None, flexible = False):
             v0, (_, pb, pc, pd) = xyz[0], [idx[x] for x in j['atoms']]
             F = _frame(v0[pc], v0[pd], v0[pb])
             src = 3 * o6_link[r] + 2 if r in o6_link and j['atoms'] == ['O5', 'C5', 'C6', 'O6'] else None
-            child = add_pendant(*[point[(out, x)] for x in j['atoms'][:3]], float(np.linalg.norm(v0[pd] - v0[pc])), _angle(v0[pb], v0[pc], v0[pd]), j['linked'].get(key, [j['value']])[0], src, {'residue': r, 'kind': j.get('kind', 'exocyclic'), 'atoms': j['atoms']})
+            child = add_pendant(*[point[(out, x)] for x in j['atoms'][:3]], float(np.linalg.norm(v0[pd] - v0[pc])), _angle(v0[pb], v0[pc], v0[pd]), j['linked'].get(key, [j['value']])[0], src, {'residue': r, 'kind': j.get('kind', 'exocyclic'), 'atoms': j['atoms'], 'modes': j.get('shares', {}).get(key, j.get('shares', {}).get('', []))})
             for x in j['body']:
                 if x not in drop[r] and body_of[x] is j:
                     add_atom(r, out, rr['code'], x, f['elements'][idx[x]], child, np.repeat(((v0[idx[x]] - v0[pc]) @ F)[None], V, 0))
@@ -775,8 +824,11 @@ def compile_glycan(glycan, stereo = None, flexible = False):
         levels.append(lv)
     for l in links:
         l['omega_default'] = next((j['linked'].get(res[l['acceptor']]['pendant_key'], [j['value']])[0] for j in frags[res[l['acceptor']]['fragment']]['joints'] if j['atoms'] == ['O5', 'C5', 'C6', 'O6']), 0.0) if l['position'] == 6 else 0.0
+    K = max([len(p['modes']) for p in pendants] + [1])
+    pmode = np.array([[m[0] for m in p['modes']] + [p['default']] * (K - len(p['modes'])) for p in pendants], dtype = float).reshape(len(pendants), K)
+    pweight = np.array([([m[1] for m in p['modes']] + [0.0] * (K - len(p['modes']))) if p['modes'] else [1.0] + [0.0] * (K - 1) for p in pendants], dtype = float).reshape(len(pendants), K)
     tensors = {'local': torch.tensor(np.stack([a['local'] for a in atoms], 1)), 'point_body': torch.tensor([a['body'] for a in atoms]), 'point_res': torch.tensor([a['res'] for a in atoms]),
-               'pendant_default': torch.tensor(np.radians([p['default'] for p in pendants])), 'levels': levels}
+               'pendant_default': torch.tensor(np.radians([p['default'] for p in pendants])), 'pendant_modes': torch.tensor(np.radians(pmode)), 'pendant_weight': torch.tensor(pweight), 'levels': levels}
     return {'glycan': glycan, 'stereo': stereo, 'residues': res, 'links': links, 'pendants': pendants, 'n_bodies': len(depth),
             'n_variants': [len(frags[rr['fragment']]['variants']) for rr in res], 'puckers': [[v['conformation'] for v in frags[rr['fragment']]['variants']] for rr in res],
             'atom_name': [a['atom_name'] for a in atoms], 'element': [a['element'] for a in atoms], 'residue_number': [a['residue_number'] for a in atoms],
@@ -960,6 +1012,26 @@ def find_clashes(plan, xyz, cutoff = 2.0, heavy_only = True, pairs = None, chunk
         return torch.zeros(len(xyz), dtype = torch.long, device = xyz.device), torch.full((len(xyz),), float('inf'), device = xyz.device)
     d = [(x[:, i] - x[:, j]).norm(dim = -1) for x in xyz.split(chunk_size)]
     return torch.cat([(c < cutoff).sum(-1) for c in d]), torch.cat([c.min(-1).values for c in d])
+
+
+def sample_pendants(plan, n, seed = None, jitter = 0.0):
+    """Draws free pendant torsions from the rotamer shares the fragment library mined from the cache's MD, independently per pendant and per conformer.
+    A pendant the library holds no shares for, an aglycone or a substituent among them, keeps its fragment's own value, which is what build_coordinates uses without this.
+    Args:
+        plan (dict): Build plan from compile_glycan.
+        n (int): Conformers to draw.
+        seed (int, optional): Seed of the draw; without one the global generator is used.
+        jitter (float): Standard deviation in degrees of a normal spread within the drawn rotamer, for an ensemble that should not be perfectly staggered.
+    Returns:
+        torch.Tensor: [n, P] pendant torsions in radians, to pass to choose_rotamers or build_coordinates.
+    """
+    w, m = plan['tensors']['pendant_weight'], plan['tensors']['pendant_modes']
+    if not len(w):
+        return torch.zeros(n, 0, dtype = m.dtype)
+    gen = torch.Generator().manual_seed(seed) if seed is not None else None
+    idx = torch.multinomial(w[None].expand(n, -1, -1).reshape(-1, w.shape[1]), 1, generator = gen).view(n, -1, 1)
+    out = m[None].expand(n, -1, -1).gather(2, idx)[..., 0]
+    return out + torch.randn(out.shape, generator = gen, dtype = out.dtype) * np.radians(jitter) if jitter else out
 
 
 def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.0, rounds = 3, pairs = None):
