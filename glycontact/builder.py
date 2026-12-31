@@ -827,8 +827,11 @@ def compile_glycan(glycan, stereo = None, flexible = False):
     K = max([len(p['modes']) for p in pendants] + [1])
     pmode = np.array([[m[0] for m in p['modes']] + [p['default']] * (K - len(p['modes'])) for p in pendants], dtype = float).reshape(len(pendants), K)
     pweight = np.array([([m[1] for m in p['modes']] + [0.0] * (K - len(p['modes']))) if p['modes'] else [1.0] + [0.0] * (K - 1) for p in pendants], dtype = float).reshape(len(pendants), K)
+    NV = max([len(frags[rr['fragment']]['variants']) for rr in res] + [1])
+    vweight = np.array([[float(v['n']) for v in frags[rr['fragment']]['variants']] + [0.0] * (NV - len(frags[rr['fragment']]['variants'])) for rr in res], dtype = float).reshape(len(res), NV)
     tensors = {'local': torch.tensor(np.stack([a['local'] for a in atoms], 1)), 'point_body': torch.tensor([a['body'] for a in atoms]), 'point_res': torch.tensor([a['res'] for a in atoms]),
-               'pendant_default': torch.tensor(np.radians([p['default'] for p in pendants])), 'pendant_modes': torch.tensor(np.radians(pmode)), 'pendant_weight': torch.tensor(pweight), 'levels': levels}
+               'pendant_default': torch.tensor(np.radians([p['default'] for p in pendants])), 'pendant_modes': torch.tensor(np.radians(pmode)), 'pendant_weight': torch.tensor(pweight),
+               'pucker_weight': torch.tensor(vweight), 'levels': levels}
     return {'glycan': glycan, 'stereo': stereo, 'residues': res, 'links': links, 'pendants': pendants, 'n_bodies': len(depth),
             'n_variants': [len(frags[rr['fragment']]['variants']) for rr in res], 'puckers': [[v['conformation'] for v in frags[rr['fragment']]['variants']] for rr in res],
             'atom_name': [a['atom_name'] for a in atoms], 'element': [a['element'] for a in atoms], 'residue_number': [a['residue_number'] for a in atoms],
@@ -1032,6 +1035,24 @@ def sample_pendants(plan, n, seed = None, jitter = 0.0):
     idx = torch.multinomial(w[None].expand(n, -1, -1).reshape(-1, w.shape[1]), 1, generator = gen).view(n, -1, 1)
     out = m[None].expand(n, -1, -1).gather(2, idx)[..., 0]
     return out + torch.randn(out.shape, generator = gen, dtype = out.dtype) * np.radians(jitter) if jitter else out
+
+
+def sample_puckers(plan, n, seed = None, weights = None):
+    """Draws ring shapes from the shares the fragment library mined from the cache, independently per residue and per conformer.
+    A residue whose fragment holds one shape always draws it, which is what build_coordinates uses without this, and choose_rotamers may still move a shape out of a clash afterwards. A mined share is pooled over every context the cache saw a residue in, substitution included, so a caller that knows better should pass its own weights.
+    Args:
+        plan (dict): Build plan from compile_glycan.
+        n (int): Conformers to draw.
+        seed (int, optional): Seed of the draw; without one the global generator is used.
+        weights (torch.Tensor, optional): [R, V] non-negative shares per residue, in place of the library's, rows normalized here; columns beyond a residue's own variants must be zero.
+    Returns:
+        torch.Tensor: [n, R] long ring-shape variants, to pass to choose_rotamers or build_coordinates.
+    """
+    w = plan['tensors']['pucker_weight'] if weights is None else weights.to(plan['tensors']['pucker_weight'])
+    if not len(w):
+        return torch.zeros(n, 0, dtype = torch.long)
+    gen = torch.Generator().manual_seed(seed) if seed is not None else None
+    return torch.multinomial(w[None].expand(n, -1, -1).reshape(-1, w.shape[1]), 1, replacement = True, generator = gen).view(n, -1)
 
 
 def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.0, rounds = 3, pairs = None):
