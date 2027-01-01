@@ -3,7 +3,6 @@ import os
 import copy
 import time
 import tempfile
-from pathlib import Path
 from typing import Literal
 import numpy as np
 import pandas as pd
@@ -42,7 +41,7 @@ def get_all_structure_graphs(glycan, stereo = None, libr = None):
     Returns:
         list: A list of tuples containing the PDB file name and the corresponding structure graph.
     """
-    libr = HashableDict(libr)
+    libr = HashableDict(lib if libr is None else libr)
     global_path = get_global_path()
     if stereo is None:
         return get_all_structure_graphs(glycan, "alpha", libr) + get_all_structure_graphs(glycan, "beta", libr)
@@ -495,12 +494,17 @@ def build_baselines(data: list[nx.DiGraph], fn: callable = np.mean) -> tuple[cal
                 )
                 phi[name].append(g.nodes[n]["phi_angle"])
                 psi[name].append(g.nodes[n]["psi_angle"])
-    for pred in [sasa, flex, phi, psi]:
+    for pred in [sasa, flex]:
         default = []
         for k, v in pred.items():
             default += v
             pred[k] = fn(v)
         pred["default"] = fn(default)
+    for pred in [phi, psi]:  # fn sees angles centered on their circular mean, as values on both sides of ±180° would otherwise average to about 0°
+        pred["default"] = [a for v in pred.values() for a in v]
+        for k, v in pred.items():
+            center = np.degrees(np.arctan2(np.mean(np.sin(np.radians(v))), np.mean(np.cos(np.radians(v)))))
+            pred[k] = float((fn((np.array(v) - center + 180) % 360 - 180) + center + 180) % 360 - 180)
     return lambda x: phi.get(x, phi["default"]), \
         lambda x: psi.get(x, psi["default"]), \
         lambda x: sasa.get(x, sasa["default"]), \
@@ -579,7 +583,7 @@ def predict_structure_ensemble(glycan: str, model: torch.nn.Module, count: int =
     for node in G.nodes:
         G.nodes[node].update({"phi_angle": 0.0, "psi_angle": 0.0} if node % 2 else {"SASA": 0.0, "flexibility": 0.0})
     edge_index = torch.tensor(list(G.edges), dtype = torch.long).reshape(-1, 2).T
-    data = torch_geometric.data.Data(x = torch.tensor([(lib if libr is None else libr).get(G.nodes[n]["string_labels"], 0) for n in range(len(G))]), edge_index = torch.cat([edge_index, edge_index.flip(0)], dim = 1))
+    data = torch_geometric.data.Data(x = torch.tensor([(lib if libr is None else libr).get(G.nodes[n]["string_labels"], len(lib if libr is None else libr)) for n in range(len(G))]), edge_index = torch.cat([edge_index, edge_index.flip(0)], dim = 1))
     return sample_from_model(model, [(data, G)], count = count)
 
 
@@ -781,7 +785,7 @@ def train_model(
                 metrics[phase]["psi_loss"][-1], 
                 metrics[phase]["sasa_loss"][-1], 
                 metrics[phase]["flex_loss"][-1],
-                float(scheduler.get_last_lr()[0]) if scheduler else 0.001,
+                optimizer.param_groups[0]["lr"],
             ))
             # Keep best model state_dict
             if phase == "val":
@@ -838,9 +842,12 @@ def nmr_df_to_training_data(nmr_df, libr):
       with tempfile.NamedTemporaryFile(suffix = '.pdb', mode = 'w', delete = False) as f:
         f.write(pdb_content)
         tmp_path = f.name
-      graph = get_structure_graph(canon, libr = libr, example_path = tmp_path, skip_sasa = True)
-      os.unlink(tmp_path)
+      try:
+        graph = get_structure_graph(canon, libr = libr, example_path = tmp_path, skip_sasa = True)
+      finally:
+        os.unlink(tmp_path)
       if graph is None:
+        errors.append((glycan, "structure does not annotate as this glycan"))
         continue
       pyg = graph2pyg(graph, 1.0, canon, f"nmr_{source}", libr = libr)
       if pyg is None:

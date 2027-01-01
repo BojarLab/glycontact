@@ -4,7 +4,6 @@ import viscose as vc
 import networkx as nx
 import re
 import os
-import copy
 import datetime
 import tempfile
 from collections import Counter, defaultdict
@@ -507,7 +506,7 @@ def extract_3D_coordinates(pdb_file):
                 modified_lines.append(modified_line)
         relevant_lines = modified_lines
     # Read the relevant lines into a DataFrame using fixed-width format
-    out = pd.read_fwf(StringIO(''.join(relevant_lines)), names = columns,
+    out = pd.read_fwf(StringIO(''.join(relevant_lines)), names = columns, dtype = {'chain_id': str},
                       colspecs = [(0, 6), (6, 11), (12, 16), (17, 20), (20, 22), (22, 26),
                                   (30, 38), (38, 46), (46, 54), (54, 60), (60, 66), (76, 78)])
     for col in ['x', 'y', 'z', 'occupancy', 'temperature_factor']:
@@ -654,10 +653,10 @@ def inter_structure_torsion_variability(glycan, stereo = None, mode = 'standard'
     if len(torsion_tables) < 2:
         return pd.DataFrame()
     linkages = torsion_tables[0]['linkage'].tolist()
-    phi_values = np.array([[table[table['linkage'] == link]['phi'].iloc[0] if len(table[table['linkage'] == link]) > 0 else np.nan for link in linkages] for table in torsion_tables])
-    psi_values = np.array([[table[table['linkage'] == link]['psi'].iloc[0] if len(table[table['linkage'] == link]) > 0 else np.nan for link in linkages] for table in torsion_tables])
-    omega_raw = [[table[table['linkage'] == link]['omega'].iloc[0] if len(table[table['linkage'] == link]) > 0 else np.nan for link in linkages] for table in torsion_tables]
-    omega_values = np.array([[val if val is not None else np.nan for val in row] for row in omega_raw])
+    aligned = [table.drop_duplicates('linkage').set_index('linkage').reindex(linkages) for table in torsion_tables]
+    phi_values = np.array([table['phi'].to_numpy(dtype = float) for table in aligned])
+    psi_values = np.array([table['psi'].to_numpy(dtype = float) for table in aligned])
+    omega_values = np.array([table['omega'].to_numpy(dtype = float) for table in aligned])
     weights = np.array(get_cluster_frequencies(glycan, my_path = my_path), dtype = float) if mode == 'weighted' else np.ones(len(torsion_tables))
     weights = weights if len(weights) == len(torsion_tables) else np.ones(len(torsion_tables))
 
@@ -1348,10 +1347,7 @@ def get_sasa_table(glycan, stereo = None, my_path = None, fresh = False):
     import mdtraj as md
     is_single_pdb = my_path is not None and Path(my_path).suffix != ''
     stereo = _default_stereo(glycan, stereo)
-    if my_path is None:
-        pdb_files = fetch_pdbs(glycan, stereo = stereo)
-    else:
-        pdb_files = [my_path] if is_single_pdb else sorted(str(p) for p in Path(my_path).glob(f"*{stereo}*"))
+    pdb_files = [my_path] if is_single_pdb else fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
     df = pd.DataFrame()
     for pdb_file in pdb_files:
         df, _ = get_annotation(glycan, pdb_file)
@@ -1370,13 +1366,13 @@ def get_sasa_table(glycan, stereo = None, my_path = None, fresh = False):
     sasa_values = {}
     for p, pdb_file in enumerate(pdb_files):
         if not isinstance(pdb_file, tuple):
-            structure = md.load(pdb_file)
+            structure = md.load_pdb(pdb_file)
         else:  # Create temporary file in a way that doesn't keep the file handle open
             fd, temp_path = tempfile.mkstemp(suffix = '.pdb')
             try:
                 with os.fdopen(fd, 'w') as tmp:
                     tmp.write(df_to_pdb_content(pdb_file[0]))
-                structure = md.load(temp_path)  # Load the file after closing it
+                structure = md.load_pdb(temp_path)  # Load the file after closing it
             finally:
                 os.unlink(temp_path)  # Always clean up the temporary file
         if is_single_pdb:
@@ -1591,7 +1587,7 @@ def compute_merge_SASA_flexibility(glycan, mode = 'weighted', stereo = None, my_
                 if linker_atoms:
                     linker_df = pd.DataFrame(linker_atoms)
                     df = pd.concat([df, linker_df], ignore_index = True)
-                    structure = md.load(pdb_path)
+                    structure = md.load_pdb(pdb_path)
                     linker_chain_id = linker_df['chain_id'].iloc[0]
                     linker_atom_indices = [atom.index for atom in structure.topology.atoms if atom.residue.resSeq == linker_res_num and atom.residue.chain.chain_id == linker_chain_id]
                     if linker_atom_indices:
@@ -1602,7 +1598,7 @@ def compute_merge_SASA_flexibility(glycan, mode = 'weighted', stereo = None, my_
         flexibility = df.groupby('residue_number')['temperature_factor'].mean()
         flexibility_rmsf = np.sqrt(3 * flexibility / (8 * np.pi**2))
         monosaccharides = df.drop_duplicates('residue_number').set_index('residue_number')['IUPAC']
-        flex_df = pd.DataFrame({'Monosaccharide_id': df.residue_number.unique(), 'Monosaccharide': monosaccharides, 'flexibility': flexibility_rmsf}).reset_index(drop = True)
+        flex_df = pd.DataFrame({'Monosaccharide': monosaccharides, 'flexibility': flexibility_rmsf}).rename_axis('Monosaccharide_id').reset_index()
         flex_df['torsion_flexibility'] = np.nan
     else:
         pdbs = fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
@@ -1621,7 +1617,7 @@ def compute_merge_SASA_flexibility(glycan, mode = 'weighted', stereo = None, my_
             flexibility = flexibility.groupby(flexibility.index).mean()
             flexibility_rmsf = np.sqrt(3 * flexibility / (8 * np.pi**2))
             monosaccharides = ex_df.drop_duplicates('residue_number').set_index('residue_number')['IUPAC']
-            flex_df = pd.DataFrame({'Monosaccharide_id': ex_df.residue_number.unique(), 'Monosaccharide': monosaccharides, 'flexibility': flexibility_rmsf}).reset_index(drop = True)
+            flex_df = pd.DataFrame({'Monosaccharide': monosaccharides, 'flexibility': flexibility_rmsf}).rename_axis('Monosaccharide_id').reset_index()
             flex_df['torsion_flexibility'] = np.nan
     if sasa.empty:
         return flex_df
@@ -2032,12 +2028,12 @@ def get_glycosidic_torsions(df_or_glycan, interaction_dict_or_pdb_path = None):
         if len(atoms) >= 3:
             o5_coord = first_glycan[first_glycan['atom_name'] == 'O5'].iloc[0][['x', 'y', 'z']].values.astype(float)
             if res_name == 'ASN' and all(k in atoms for k in ['CA', 'CB', 'CG', 'ND2']):
-                coords_phi = [atoms['CA'], atoms['CB'], atoms['CG'], atoms['ND2']]
-                coords_psi = [atoms['CB'], atoms['CG'], atoms['ND2'], c1_coord]
+                coords_phi = [o5_coord, c1_coord, atoms['ND2'], atoms['CG']]
+                coords_psi = [c1_coord, atoms['ND2'], atoms['CG'], atoms['CB']]
             elif all(k in atoms for k in ['CA', 'CB']) and ('OG' in atoms or 'OG1' in atoms):
                 og = atoms.get('OG', atoms.get('OG1'))
-                coords_phi = [atoms['CA'], atoms['CB'], og, c1_coord]
-                coords_psi = [atoms['CB'], og, c1_coord, o5_coord]
+                coords_phi = [o5_coord, c1_coord, og, atoms['CB']]
+                coords_psi = [c1_coord, og, atoms['CB'], atoms['CA']]
             else:
                 coords_phi = None
             if coords_phi:
@@ -2209,45 +2205,29 @@ def calculate_ring_pucker(df: pd.DataFrame, residue_number: int) -> Dict:
         if q2 < 0.1:  # Almost planar
             conformation = "Planar"
         else:  # Determine envelope or twist based on the phase angle
-            envelope_types = {0: "C3-endo", 72: "C4-endo", 144: "O4-endo", 216: "C1-endo", 288: "C2-endo"}
-            twist_types = {36: "3T4", 108: "4TO", 180: "OT1", 252: "1T2", 324: "2T3"}
-            if abs(theta % 72) < 18:  # Within 18° of a multiple of 72°
-                # Envelope conformations (E)
-                closest_angle = round(theta / 72) * 72
-                conformation = envelope_types.get(closest_angle % 360, "")
-            else:
-                # Twist conformations (T)
-                closest_angle = round((theta - 36) / 72) * 72 + 36
-                conformation = twist_types.get(closest_angle % 360, "")
+            # Ten envelopes at multiples of 36° and ten twists halfway between them; the atom above the ring stands before the letter and the one below it after
+            a = [atom[1] if atom[0] == 'C' else 'O' for atom in ring_atoms]
+            shapes = [f"E{a[0]}", f"{a[4]}T{a[0]}", f"{a[4]}E", f"{a[4]}T{a[3]}", f"E{a[3]}", f"{a[2]}T{a[3]}", f"{a[2]}E", f"{a[2]}T{a[1]}", f"E{a[1]}", f"{a[0]}T{a[1]}",
+                      f"{a[0]}E", f"{a[0]}T{a[4]}", f"E{a[4]}", f"{a[3]}T{a[4]}", f"{a[3]}E", f"{a[3]}T{a[2]}", f"E{a[2]}", f"{a[1]}T{a[2]}", f"{a[1]}E", f"{a[1]}T{a[0]}"]
+            conformation = shapes[round(theta / 18) % 20]
     else:
         # Pyranoses and sialic acid rings are both 6-membered, so theta = arccos(q3/Q)
         theta = np.degrees(np.arccos(np.clip(qm[2] / Q, -1, 1))) if Q > 0 else 0.0
         phi_main = phi[1]  # Main pseudorotational angle
         if is_sialic:
-            if theta < 30:  # Sialic acids typically prefer a 2C5 chair conformation
-                conformation = "2C5"
+            if theta < 30:  # C5 above the ring and C2 below it, the less common inverted chair
+                conformation = "5C2"
             elif theta > 150:
-                conformation = "5C2"  # Less common inverted chair
+                conformation = "2C5"  # Sialic acids typically prefer a 2C5 chair conformation
             else:
-                conformation = "B2,5" if (330 <= phi_main or phi_main < 30) else "B3,O6" if (
-                            150 <= phi_main < 210) else "S3,5"
+                conformation = ["B2,5", "4S2", "4,OB", "OS3", "B3,6", "2S6", "2,5B", "2S4", "B4,O", "3SO", "3,6B", "6S2"][round(phi_main / 30) % 12]
         elif theta < 45:  # The ring as it is: the natural chair of an L-sugar is its mirror image, 1C4
             conformation = "4C1"
         elif theta > 135:
             conformation = "1C4"
         else:
-            # Check for boat/skew-boat
-            boat_types = {0: "B1,4", 60: "B2,5", 120: "B3,6", 180: "B1,4", 240: "B2,5", 300: "B3,6"}
-            skew_types = {30: "1S3", 90: "2S6", 150: "3S1", 210: "4S2", 270: "5S3", 330: "6S4"}
-            # Find closest reference angle
-            if abs(phi_main % 60) < 30:
-                # Boat conformation
-                closest_angle = round(phi_main / 60) * 60
-                conformation = boat_types.get(closest_angle % 360, "")
-            else:
-                # Skew-boat conformation
-                closest_angle = round((phi_main - 30) / 60) * 60 + 30
-                conformation = skew_types.get(closest_angle % 360, "")
+            # Boats at multiples of 60° and skew-boats halfway between them; the atoms above the ring stand before the letter and those below it after
+            conformation = ["B1,4", "3S1", "3,OB", "OS2", "B2,5", "1S5", "1,4B", "1S3", "B3,O", "2SO", "2,5B", "5S1"][round(phi_main / 30) % 12]
     return {
         'residue': residue_number,
         'monosaccharide': mono_type,
@@ -2329,6 +2309,7 @@ def extract_functional_groups(df):
         first_atom = {}
         for i, name in enumerate(residue_df['atom_name']):
             first_atom.setdefault(name, i)
+        carbons = atom_coords[(residue_df['element'] == 'C').to_numpy()]
         for c_name, c_coord, element in zip(residue_df['atom_name'], atom_coords, residue_df['element']):
             if element != 'C':
                 continue
@@ -2337,7 +2318,7 @@ def extract_functional_groups(df):
                 o_coord = atom_coords[first_atom[o_name]]
                 oh_vector = o_coord - c_coord
                 oh_length = np.linalg.norm(oh_vector)
-                if oh_length > 0:
+                if oh_length > 0 and (np.linalg.norm(carbons - o_coord, axis = 1) < 1.7).sum() < 2:  # an oxygen between two carbons of its residue closes a ring and is no substituent
                     oh_unit = oh_vector / oh_length
                     oh_groups.append({
                         'residue': res_num,

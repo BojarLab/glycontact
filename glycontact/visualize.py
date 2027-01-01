@@ -5,9 +5,9 @@ import viscose as vc
 from pathlib import Path
 from scipy.cluster import hierarchy
 from collections import Counter, defaultdict
-from typing import Dict, Tuple, List, Optional, Union
+from typing import Dict, Tuple, List, Optional
 from glycontact.process import (inter_structure_variability_table, get_structure_graph, structure_graphs, df_to_pdb_content,
-                                monosaccharide_preference_structure, map_dict, get_example_pdb, extract_3D_coordinates, unilectin_data, _finish)
+                                monosaccharide_preference_structure, map_dict, get_example_pdb, extract_3D_coordinates, C2_PATTERN, NON_MONO, _finish)
 from glycowork.glycan_data.stats import cohen_d, get_alphaN
 from glycowork.motif.draw import GlycoDraw, sugar_dict, col_dict_base
 from glycowork.motif.processing import canonicalize_iupac, rescue_glycans
@@ -147,7 +147,7 @@ def plot_glycan_score(glycan, score_list=[], attribute="SASA", filepath='') :
         ggraph = get_structure_graph(glycan)
         scores = np.array(list(nx.get_node_attributes(ggraph, attribute).values()))
     else:
-        scores = np.array(score_list[:-1])  # Remove -R value
+        scores = np.array(score_list[:glycan.count('(') + 1])  # One value per monosaccharide; a trailing -R value is dropped
     # Normalize scores
     score_range = scores.max() - scores.min()
     normalized_scores = (scores - scores.min()) / score_range if score_range > 0 else np.zeros_like(scores)
@@ -234,13 +234,7 @@ def add_snfg_symbol(view, center, mono_name, alpha=1.0):
             (2, 4), (2, 5),
             (3, 4), (3, 5)
         ]
-        # First add surface for filled faces
-        vertices_list = vertices.tolist()
-        faces = [
-            [0, 2, 4], [0, 4, 3], [0, 3, 5], [0, 5, 2],  # Right half
-            [1, 2, 4], [1, 4, 3], [1, 3, 5], [1, 5, 2]   # Left half
-        ]
-        # Then add thinner cylinders for edges
+        # Add thin cylinders for edges
         for edge in edges:
             start = vertices[edge[0]]
             end = vertices[edge[1]]
@@ -331,8 +325,9 @@ def _do_3d_plotting(pdb_file, coords, labels, view=None, color='', bond_color=No
                     bonds[b['serial']].add(a['serial'])
     oxygens = [a for a in atoms if a['elem'] == 'O']
     for a in atoms:
-        anomeric = 'C2' if a['mono'] in {'SIA', 'SLB', 'NGC', '0KN', 'FRU', '1CU', '0CU', '4CD', '1CD'} else 'C1'
-        if a['name'] != anomeric:
+        anomeric = 'C2' if a['mono'] in C2_PATTERN.split('|') else 'C1'
+        # Besides anomeric carbons, the sulfur, carbon, or phosphorus of a substituent residue (SO3, MEX, ACX, PCX) binds an oxygen of the sugar it sits on
+        if a['name'] != anomeric and (a['mono'] not in NON_MONO or a['elem'] == 'O'):
             continue
         best, best_d = None, 1.8
         for o in oxygens:
@@ -424,8 +419,9 @@ def plot_glycan_3D(glycan, filepath = None, stereo = None, view = None, show_vol
         view = py3Dmol.view(width = 800, height = 800)
     # Get structure data
     pdb_file = get_example_pdb(glycan, stereo=stereo) if not filepath else filepath
-    coords_df = pdb_file[0] if isinstance(pdb_file, tuple) else extract_3D_coordinates(pdb_file)
-    coords_df = coords_df[~coords_df['atom_name'].str.startswith('H')]
+    # Drawn from the atoms extract_3D_coordinates keeps, so that the protein and waters of a complex cannot shift the PDB lines against the coordinates
+    pdb_file = pdb_file if isinstance(pdb_file, tuple) else (extract_3D_coordinates(pdb_file),)
+    coords_df = pdb_file[0][~pdb_file[0]['atom_name'].str.startswith('H')]
     coords = coords_df[['x', 'y', 'z']].values
     labels = [f"{row['residue_number']}_{row['monosaccharide']}_{row['atom_name']}" for _, row in coords_df.iterrows()]
     if color_by_confidence:

@@ -35,15 +35,10 @@ def get_binding_pocket(glycan, pdb_path, binding_monosaccharide = None, cutoff =
     else:
         target_residues = glycan_df[glycan_df['monosaccharide'] == binding_monosaccharide]
         if len(target_residues) == 0:
-            for pdb_code, iupac in map_dict.items():
-                if binding_monosaccharide in iupac or iupac.startswith(binding_monosaccharide):
-                    potential_residues = glycan_df[glycan_df['monosaccharide'] == pdb_code]
-                    if len(potential_residues) > 0:
-                        target_residues = potential_residues
-                        break
+            target_residues = glycan_df[glycan_df['IUPAC'].str.split('(').str[0] == binding_monosaccharide]
         if len(target_residues) == 0:
             return pd.DataFrame()
-    traj = md.load(pdb_path)
+    traj = md.load_pdb(pdb_path)
     topology = traj.topology
     target_keys = set(zip(target_residues['chain_id'], target_residues['residue_number']))
     target_atom_indices, target_atoms = [], []
@@ -112,7 +107,7 @@ def save_binding_pocket_pdb(result_df, pdb_path, glycan, output_path):
     glycan_df = pd.concat(glycan_df, ignore_index = True) if isinstance(glycan_df, tuple) else glycan_df
     if len(glycan_df) == 0:
         raise ValueError(f"Could not find glycan {glycan} in PDB file")
-    traj = md.load(pdb_path)
+    traj = md.load_pdb(pdb_path)
     topology = traj.topology
     atom_indices_to_keep = []
     glycan_residues = set((row['chain_id'], row['residue_number']) for _, row in glycan_df.iterrows())
@@ -150,7 +145,7 @@ def get_glycan_shielding(glycan, pdb_path, cutoff = 15.0, threshold = 1.0, same_
     glycan_df = glycan_df[0] if isinstance(glycan_df, tuple) else glycan_df
     if len(glycan_df) == 0:
         return pd.DataFrame()
-    traj = md.load(pdb_path)
+    traj = md.load_pdb(pdb_path)
     topology = traj.topology
     specified_glycan_residues = set((row['chain_id'], row['residue_number']) for _, row in glycan_df.iterrows())
     specified_glycan_atom_indices, atoms_without_specified_glycan = [], []
@@ -232,7 +227,7 @@ def get_glycan_protein_interactions(glycan, pdb_path, cutoff = 4.0, hbond_cutoff
     if len(glycan_df) == 0:
         return pd.DataFrame()
     glycan_df = glycan_df[~glycan_df['atom_name'].str.startswith('H')].reset_index(drop = True)
-    traj = md.load(pdb_path)
+    traj = md.load_pdb(pdb_path)
     topology = traj.topology
     protein_atoms = [atom for atom in topology.atoms if atom.residue.is_protein and atom.element.symbol != 'H']
     if len(protein_atoms) == 0:
@@ -345,10 +340,10 @@ def get_glycan_sequences_from_pdb(pdb_file):
             coord = o_coords[j]
             linkage_pos = o_names[j][1:]
             if is_c2_linked:
-                o_ref = res1_data['atoms'].get('O6')
+                o_ref = res1_data['atoms'].get('O5' if mono_name.endswith('f') else 'O6')
                 c_ref = res1_data['atoms'].get('C3')
             else:
-                o_ref = res1_data['atoms'].get('O5')
+                o_ref = res1_data['atoms'].get('O4' if mono_name.endswith('f') else 'O5')
                 c_ref = res1_data['atoms'].get('C2')
             if o_ref is not None and c_ref is not None:
                 v1 = o_ref - c_coord
@@ -380,7 +375,7 @@ def get_glycan_sequences_from_pdb(pdb_file):
         for child_key, link_pos, anomer in children:
             child_seq = build_sequence(child_key)
             if child_seq:
-                anomeric_carbon = 2 if child_seq.endswith(("Neu5Ac", "Neu5Gc", "Kdn", "Fru", "Fruf")) else 1
+                anomeric_carbon = 2 if re.search(C2_PATTERN, residue_info[child_key]['mono']) else 1
                 child_parts.append(f"{child_seq}({anomer}{anomeric_carbon}-{link_pos})")
         if len(child_parts) == 1:
             return f"{child_parts[0]}{mono}"

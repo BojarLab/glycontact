@@ -1076,7 +1076,7 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
         return pend, puck
     pairs = get_neighbor_pairs(plan, heavy_only = True) if pairs is None else pairs
     body = T['point_body']
-    under, branch = torch.zeros(len(plan['pendants']), plan['n_bodies'], dtype = torch.bool), []
+    under, branch, axis = torch.zeros(len(plan['pendants']), plan['n_bodies'], dtype = torch.bool), [], torch.zeros(len(plan['pendants']), 2, dtype = torch.long)
     for lv in T['levels']:
         if 'seat' in lv:
             under[:, lv['seat']['child']] |= under[:, lv['seat']['body']]
@@ -1087,9 +1087,10 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
                 if kind == 'pendant':
                     free = lv[kind]['src'] >= 3 * L
                     under[lv[kind]['src'][free] - 3 * L, child[free]] = True
+                    axis[lv[kind]['src'][free] - 3 * L] = torch.stack([lv[kind]['b'], lv[kind]['c']], 1)[free]
                 else:
                     branch.extend(child.tolist())
-    flip = (under[:, body[pairs['i']]] ^ under[:, body[pairs['j']]]).to(dev)
+    flip, turns, axis = (under[:, body[pairs['i']]] ^ under[:, body[pairs['j']]]).to(dev), under[:, body].to(dev), axis.to(dev)
     beyond = torch.eye(len(plan['residues']), dtype = torch.bool)
     for r in reversed(range(1, len(plan['residues']))):  # from the leaves inward, so a residue reaches every ancestor and not just its parent
         beyond[plan['residues'][r]['parent']] |= beyond[r]
@@ -1113,9 +1114,15 @@ def choose_rotamers(plan, torsions, pendants = None, puckers = None, cutoff = 2.
                 continue
             cand = torch.cat([state[hit, k:k + 1], values.expand(len(hit), -1)], 1)
             m = cand.shape[1]
-            trial = [pend[hit].repeat(m, 1), puck[hit].repeat(m, 1)]
-            trial[state is puck][:, k] = cand.T.reshape(-1)
-            built = build_coordinates(plan, torsions[hit].repeat(m, 1, 1), *trial)
+            if state is pend:  # a side chain turns rigidly about its bond with everything it carries, so its rotamers are rotations of the atoms beyond that bond and nothing else is rebuilt
+                built, (b, c) = xyz[hit].repeat(m, 1, 1), xyz[hit][:, axis[k]].unbind(1)
+                u, v = torch.nn.functional.normalize(c - b, dim = -1).repeat(m, 1)[:, None], built[:, turns[k]] - c.repeat(m, 1)[:, None]
+                turn = (cand.T - state[hit, k]).reshape(-1, 1, 1)
+                built[:, turns[k]] = c.repeat(m, 1)[:, None] + v * torch.cos(turn) + torch.cross(u.expand_as(v), v, dim = -1) * torch.sin(turn) + u * (u * v).sum(-1, keepdim = True) * (1 - torch.cos(turn))
+            else:
+                trial = puck[hit].repeat(m, 1)
+                trial[:, k] = cand.T.reshape(-1)
+                built = build_coordinates(plan, torsions[hit].repeat(m, 1, 1), pend[hit].repeat(m, 1), trial)
             best = find_clashes(plan, built, cutoff, pairs = sub)[0].reshape(m, -1).argmin(0)
             pick = torch.arange(len(hit), device = dev)
             state[hit, k] = cand[pick, best]
