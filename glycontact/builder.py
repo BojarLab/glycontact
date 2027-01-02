@@ -571,6 +571,17 @@ def smiles_fragment(name, anomer, pucker = 'auto', n = 200, seed = 0xf00d, taken
                           'xyz': np.round(np.array([local[a] for a in atoms]), 4).tolist()}]}
 
 
+def _inherit_joints(frag, lib):
+    """Gives a generated fragment the side-chain torsions of the mined fragment it derives from, as one embedding holds one arbitrary rotamer of each.
+    The parent is the mined fragment of the same anomer and ring whose name is the longest proper prefix of this one's, Neu5Ac for Neu5Ac9NAc or Glc for GlcN, and a joint takes its value, linked values, and rotamer shares from the parent's joint about the same bond whose fourth atom sits at the same position."""
+    name, _, anomer = frag['iupac'].partition('(')
+    parents = [p for p in lib['fragments'].values() if p['n'] and p['ring'] == frag['ring'] and p['iupac'].partition('(')[2] == anomer and name.startswith(p['iupac'].partition('(')[0]) and len(p['iupac']) < len(frag['iupac'])]
+    for j in frag['joints'] if parents else ():
+        q = next((q for q in max(parents, key = lambda p: len(p['iupac']))['joints'] if q['atoms'][:3] == j['atoms'][:3] and q['atoms'][3][1:] == j['atoms'][3][1:]), None)
+        if q is not None:
+            j.update(json.loads(json.dumps({'value': q['value'], 'linked': q['linked'], 'shares': q.get('shares', {})})))
+
+
 def extend_fragment_library(names, filepath = None, out = None, n = 200, seed = 0xf00d):
     """Adds generated fragments for the residues a library has no fragment for, and writes it out.
     A residue and anomer the library already covers is left alone, mined geometry included, so this only ever fills gaps.
@@ -591,6 +602,7 @@ def extend_fragment_library(names, filepath = None, out = None, n = 200, seed = 
                 continue
             try:
                 frag = smiles_fragment(name, anomer, n = n, seed = seed, taken = set(lib['fragments']))
+                _inherit_joints(frag, lib)
                 lib['fragments'][frag['code']] = frag
                 lib['index'][(name, anomer)] = frag['code']
             except (ValueError, ImportError, KeyError) as exc:
@@ -601,29 +613,42 @@ def extend_fragment_library(names, filepath = None, out = None, n = 200, seed = 
 
 
 def apply_crystal_shares(table, filepath = None, out = None, floor = 25, rscc = 0.8, occupancy = 0.9):
-    """Replaces each fragment's free hydroxymethyl rotamer shares with the ones measured across the PDB, and writes the library out.
-    The cache's MD and the crystals agree about most residues but not about glucose, where the MD holds about 70% gg against the crystals' 50% and solution NMR's 40%, so shares taken from the PDB reproduce solution hydroxymethyl couplings and populations much better. Only the free-O6 key is rewritten: a hydroxymethyl whose O6 carries a linkage turns with that linkage's omega and keeps its mined value, as does every fragment the table holds fewer than floor measurements for, and nothing else in the library is touched.
+    """Replaces each fragment's free hydroxymethyl rotamer shares, and the free glycerol rotamer shares of a sialic acid, with the ones measured across the PDB, and writes the library out.
+    The cache's MD and the crystals agree about most residues but not about glucose, where the MD holds about 70% gg against the crystals' 50% and solution NMR's 40%, so shares taken from the PDB reproduce solution hydroxymethyl couplings and populations much better. Only the free-O6 key is rewritten: a hydroxymethyl whose O6 carries a linkage turns with that linkage's omega and keeps its mined value, as does every fragment the table holds fewer than floor measurements for.
+    The glycerol chain of a free Neu5Ac is the second such case: the MD holds O7-C7-C8-O8 21% gauche, where the crystals and the H7-H8 couplings of solution NMR hold it anti. Its three joints take the shares of the residues no linkage is made onto, each crystal torsion moved onto the joint's own atoms by the constant the rigid fragment fixes between the two, and again only the free key is rewritten.
+    A generated fragment first takes the joints of the mined fragment it derives from (_inherit_joints), crystal shares included, and then its own crystal shares where the table holds enough of its residue, so one call settles the whole library.
     Args:
-        table (str): TSV of per-residue PDB measurements, with columns iupac, omega (O5-C5-C6-O6 in degrees), o6_linked, rscc, occupancy and altloc.
+        table (str): TSV of per-residue PDB measurements, with columns iupac, glycan and node (the residue's node in glycowork's graph of that glycan), omega (O5-C5-C6-O6 in degrees), o6_linked, glyc_omega6, glyc_omega7 and glyc_omega8 (O6-C6-C7-C8, C6-C7-C8-C9 and C7-C8-C9-O9), rscc, occupancy and altloc.
         filepath (str, optional): Library to rewrite; defaults to the bundled one.
         out (str, optional): Where to write; defaults to filepath.
         floor (int): Fewest measurements a residue needs before its shares are replaced.
         rscc (float): Lowest real-space correlation coefficient kept.
         occupancy (float): Lowest occupancy kept.
     Returns:
-        dict: The library as written, and a list of (fragment, measurements) for the fragments that took crystal shares.
+        dict: The library as written, and a list of (fragment, measurements) for every joint that took crystal shares.
     """
     lib, moved = get_fragment_library(filepath or library_path), []
     df = pd.read_csv(table, sep = '\t')
-    df = df[(~df['o6_linked'].astype(bool)) & df['omega'].notna() & (df['rscc'].fillna(1) >= rscc) & (df['occupancy'].fillna(1) >= occupancy) & (~df['altloc'].astype(bool))]
-    cry = {name: g['omega'].to_numpy(dtype = float) for name, g in df.groupby(df['iupac'].astype(str).str.split('(').str[0]) if len(g) >= floor}
-    for frag in lib['fragments'].values():
-        vals = cry.get(frag['iupac'].partition('(')[0])
-        if vals is None:
-            continue
+    df = df[(df['rscc'].fillna(1) >= rscc) & (df['occupancy'].fillna(1) >= occupancy) & (~df['altloc'].astype(bool))]
+    df = df.assign(base = df['iupac'].astype(str).str.split('(').str[0])
+    cry = {name: g['omega'].to_numpy(dtype = float) for name, g in df[(~df['o6_linked'].astype(bool)) & df['omega'].notna()].groupby('base') if len(g) >= floor}
+    chain = df[df['glyc_omega7'].notna()]
+    graphs = {g: glycan_to_nxGraph(g) for g in chain['glycan'].unique()}
+    chain = chain[[not any(m < n for m in graphs[g][n]) for g, n in zip(chain['glycan'], chain['node'])]]  # a linkage node before the residue is a linkage made onto it
+    glycerol = {name: g for name, g in chain.groupby('base') if len(g) >= floor}
+    twins = {('O6', 'C6', 'C7', 'O7'): ('glyc_omega6', ['O6', 'C6', 'C7', 'C8']), ('O7', 'C7', 'C8', 'O8'): ('glyc_omega7', ['C6', 'C7', 'C8', 'C9']), ('O8', 'C8', 'C9', 'O9'): ('glyc_omega8', ['C7', 'C8', 'C9', 'O9'])}
+    for frag in sorted(lib['fragments'].values(), key = lambda f: f['n'] == 0):
+        if frag['n'] == 0:
+            _inherit_joints(frag, lib)
+        name, xyz = frag['iupac'].partition('(')[0], dict(zip(frag['atoms'], np.array(frag['variants'][0]['xyz'])))
         for j in frag.get('joints', []):
-            if j['atoms'][:4] == ['O5', 'C5', 'C6', 'O6']:
-                j.setdefault('shares', {})[''] = _circular_modes(vals)
+            col, twin = twins.get(tuple(j['atoms'][:4]), (None, None))
+            if j['atoms'][:4] == ['O5', 'C5', 'C6', 'O6'] and name in cry:
+                j.setdefault('shares', {})[''] = _circular_modes(cry[name])
+                moved.append((frag['iupac'], len(cry[name])))
+            elif col is not None and name in glycerol:
+                vals = glycerol[name][col].dropna().to_numpy(dtype = float) + _dihedral(*[xyz[a] for a in j['atoms'][:4]]) - _dihedral(*[xyz[a] for a in twin])
+                j.setdefault('shares', {})[''] = _circular_modes((vals + 180) % 360 - 180)
                 moved.append((frag['iupac'], len(vals)))
     with open(out or filepath or library_path, 'w') as f:
         json.dump({k: v for k, v in lib.items() if k != 'index'}, f, separators = (',', ':'))

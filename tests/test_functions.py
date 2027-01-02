@@ -1372,6 +1372,36 @@ def test_fragment_library_hydroxyls():
     assert not bare
 
 
+@needs_torch
+def test_inherit_joints():
+    from glycontact.builder import _inherit_joints
+    ring = ['C2', 'C3', 'C4', 'C5', 'C6', 'O6']
+    mined = {'iupac': 'Neu5Ac(a', 'n': 9, 'ring': ring, 'joints': [{'atoms': ['O8', 'C8', 'C9', 'O9'], 'value': 66.4, 'linked': {'O8': [69.3, 4]}, 'shares': {'': [[70.3, 7], [-68.8, 2]]}}]}
+    other = {'iupac': 'Neu5Ac(b', 'n': 5, 'ring': ring, 'joints': [{'atoms': ['O8', 'C8', 'C9', 'O9'], 'value': 1.0, 'linked': {}, 'shares': {}}]}
+    made = {'iupac': 'Neu5Ac9NAc(a', 'n': 0, 'ring': ring, 'joints': [{'atoms': ['O8', 'C8', 'C9', 'N9'], 'value': -92.3, 'linked': {}}, {'atoms': ['C4', 'C5', 'N5', 'C10'], 'value': 120.0, 'linked': {}}]}
+    _inherit_joints(made, {'fragments': {'SIA': mined, 'SLB': other, 'NEA': made}})
+    assert made['joints'][0] == {'atoms': ['O8', 'C8', 'C9', 'N9'], **{k: mined['joints'][0][k] for k in ('value', 'linked', 'shares')}}
+    assert made['joints'][0]['shares'] is not mined['joints'][0]['shares'] and made['joints'][1] == {'atoms': ['C4', 'C5', 'N5', 'C10'], 'value': 120.0, 'linked': {}}
+
+
+@needs_torch
+def test_apply_crystal_shares_glycerol(tmp_path):
+    from glycontact.builder import apply_crystal_shares, get_fragment_library
+    rows = [{'iupac': 'Neu5Ac(a2-3)', 'glycan': 'Neu5Ac(a2-3)Gal', 'node': 0, 'omega': np.nan, 'o6_linked': False, 'glyc_omega6': -60.0, 'glyc_omega7': 180.0, 'glyc_omega8': 60.0, 'rscc': 0.9, 'occupancy': 1.0, 'altloc': False} for _ in range(30)]
+    rows += [{**rows[0], 'glycan': 'Neu5Ac(a2-8)Neu5Ac(a2-3)Gal', 'node': 2, 'glyc_omega7': 60.0} for _ in range(5)]
+    pd.DataFrame(rows).to_csv(tmp_path / 'table.tsv', sep = '\t', index = False)
+    before = {f['iupac']: f['joints'] for f in get_fragment_library()['fragments'].values()}
+    lib, moved = apply_crystal_shares(tmp_path / 'table.tsv', out = tmp_path / 'library.json')
+    after = {f['iupac']: f['joints'] for f in get_fragment_library(tmp_path / 'library.json')['fragments'].values()}
+    old, new = [{tuple(j['atoms']): j for j in side['Neu5Ac(a']} for side in (before, after)]
+    for bond in (('O6', 'C6', 'C7', 'O7'), ('O7', 'C7', 'C8', 'O8'), ('O8', 'C8', 'C9', 'O9')):
+        assert len(new[bond]['shares']['']) == 1 and new[bond]['shares'][''][0][1] == 30
+        assert {k: v for k, v in new[bond]['shares'].items() if k} == {k: v for k, v in old[bond]['shares'].items() if k}
+    assert abs(abs(new[('O7', 'C7', 'C8', 'O8')]['shares'][''][0][0]) - 180) < 15
+    assert {tuple(j['atoms'][:3]): j['shares'] for j in after['Neu5Ac9NAc(a']}[('O7', 'C7', 'C8')] == new[('O7', 'C7', 'C8', 'O8')]['shares']
+    assert sum(name == 'Neu5Ac(a' for name, _ in moved) == 3
+
+
 def test_calculate_hydrodynamic_radii():
     assert calculate_hydrodynamic_radii(np.array([[1.0, 2.0, 3.0]]), np.array([10.0])) == pytest.approx((10, 10, 10), rel = 0.025)
     rh, rr, rv = calculate_hydrodynamic_radii(np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]), np.array([10.0, 10.0]))
