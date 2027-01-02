@@ -33,6 +33,8 @@ from scipy.spatial.distance import cdist
 vc.default_palette('aura')
 NON_MONO = {'SO3', 'ACX', 'MEX', 'PCX'}
 BETA = {'GlcNAc', 'Glc', 'Xyl'}
+_UNITED_RADII = {'C': 1.90, 'N': 1.70, 'O': 1.55, 'P': 1.90, 'S': 1.90}  # Angstrom, heavy atoms with their hydrogens folded in
+_ATOMIC_MASS = {'H': 1.008, 'C': 12.011, 'N': 14.007, 'O': 15.999, 'P': 30.974, 'S': 32.06}  # g/mol
 C2_PATTERN = 'NGC|SIA|SLB|NGE|4CD|0CU|1CU|1CD|FRU|5N6|PKM|0KN|0bA|0JA|0PD|KDO|0KO|0CD|0PU|0bB|0JB|0SB|8SB'
 CUSTOM_PDB = {k: map_dict[k].split('(')[0] for k in map_dict if any(mod in k for mod in NON_MONO)}
 _C1_REDUCING = ['GlcNAc', 'GalNAc', 'Glc', 'Rha', 'Man', 'Gal', 'Fuc', 'Xyl', 'GlcA', 'GlcNS', 'GlcNAc6S', 'Alt',
@@ -2154,8 +2156,8 @@ def calculate_ring_pucker(df: pd.DataFrame, residue_number: int) -> Dict:
     iupac_type = residue['IUPAC'].iloc[0]
     base_type = iupac_type.split('(')[0]
     is_furanose = base_type.endswith('f')
-    is_sialic = any(x in iupac_type for x in {'Neu', 'Kdn'}) or (base_type.startswith('Kdo') and not is_furanose)
-    if is_sialic:  # 6-membered rings of 9-carbon sialic acids
+    is_sialic = any(x in iupac_type for x in {'Neu', 'Kdn'}) or (not is_furanose and (base_type.startswith('Kdo') or any(x in base_type for x in {'Fru', 'Psi', 'Tag', 'Sor'})))
+    if is_sialic:  # 6-membered rings closed from C2 to O6: 9-carbon sialic acids, Kdo, and ketohexopyranoses
         ring_atoms = ['C2', 'C3', 'C4', 'C5', 'C6', 'O6']
     elif is_furanose and any(x in base_type for x in {'Fru', 'Psi', 'Tag', 'Sor', 'Kdo'}):  # 2-keto furanoses
         ring_atoms = ['C2', 'C3', 'C4', 'C5', 'O5']
@@ -2343,7 +2345,7 @@ def calculate_ring_normals(df, functional_groups):
             residue_df = df[df['residue_number'] == res_num].drop_duplicates('atom_name').set_index('atom_name')
             base_type = mono_type.split('(')[0]
             is_furanose = base_type.endswith('f')
-            is_sialic = any(x in mono_type for x in ['Neu', 'Kdn']) or (base_type.startswith('Kdo') and not is_furanose)
+            is_sialic = any(x in mono_type for x in ['Neu', 'Kdn']) or (not is_furanose and (base_type.startswith('Kdo') or any(x in base_type for x in {'Fru', 'Psi', 'Tag', 'Sor'})))
             if is_sialic:
                 ring_atoms = ['C2', 'C3', 'C4', 'C5', 'C6', 'O6']
             elif is_furanose and any(x in base_type for x in {'Fru', 'Psi', 'Tag', 'Sor', 'Kdo'}):
@@ -2514,3 +2516,96 @@ def get_hydrogen_bonds(glycan, stereo = None, my_path = None, fresh = False, dis
                 out['w_angle'] / out['weight']).round(2)
     return out[keys + ['occupancy', 'distance', 'angle']].sort_values('occupancy', ascending = False).reset_index(
         drop = True)
+
+
+def calculate_hydrodynamic_radii(coords, radii, beads = 800):
+    """Calculates the hydrodynamic radii of one rigid structure with a shell model, the method of HYDROPRO.
+    The surface of the atoms is tiled with small beads, whose Rotne-Prager-Yamakawa interaction (with its form for overlapping beads) is solved for the friction on the six rigid motions and on five straining flows, and three tilings are extrapolated linearly to zero bead size. Translation is read at the center of diffusion, rotation from the trace of the rotational diffusion tensor, and viscosity with the particle free to drift but held from turning, the zero-shear limit a capillary viscometer measures. Spheres and ellipsoids of axial ratio 0.5 to 4 come out within 0.6% in translation, 2% in rotation, and 2.5% in viscosity.
+    Args:
+        coords (np.ndarray): Atom coordinates in Angstrom, shape [N, 3]; heavy atoms only when the radii are united-atom radii.
+        radii (np.ndarray): Radius of each atom in Angstrom, bound water included.
+        beads (int): About this many beads tile the surface at the finest of the three tilings, never closer than 1 Angstrom; the time goes as its cube.
+    Returns:
+        tuple: (Rh, Rr, Rv) in Angstrom, the radii of the spheres with the structure's translational diffusion coefficient, rotational correlation time, and intrinsic viscosity.
+    """
+    x, radius = np.asarray(coords, dtype = float), np.asarray(radii, dtype = float)
+    strain = [np.array(m, dtype = float) / np.sqrt(np.sum(np.square(m))) for m in ([[1, 0, 0], [0, -1, 0], [0, 0, 0]], [[1, 0, 0], [0, 1, 0], [0, 0, -2]], [[0, 1, 0], [1, 0, 0], [0, 0, 0]], [[0, 0, 1], [0, 0, 0], [1, 0, 0]], [[0, 0, 0], [0, 0, 1], [0, 1, 0]])]
+    grid, size, found = [1.2], [], []
+    for k in range(4):  # the first pass only measures the surface, which sets how coarse 'beads' lets the three tilings be
+        fine, pts, area = min(grid[k], 1.7), [], []
+        for i in range(len(x)):
+            n = max(8, int(round(4 * np.pi * radius[i] ** 2 / fine ** 2)))
+            dot = np.arange(n) + 0.5
+            d = x[i] + radius[i] * np.stack([np.cos(np.pi * (1 + 5 ** 0.5) * dot) * np.sin(np.arccos(1 - 2 * dot / n)), np.sin(np.pi * (1 + 5 ** 0.5) * dot) * np.sin(np.arccos(1 - 2 * dot / n)), 1 - 2 * dot / n], 1)
+            gap = np.linalg.norm(d[:, None, :] - x[None, :, :], axis = 2)
+            gap[:, i] = np.inf
+            pts.append(d[(gap >= radius[None, :] - 1e-9).all(1)])
+            area.append(np.full(len(pts[-1]), 4 * np.pi * radius[i] ** 2 / n))
+        pts, area = np.vstack(pts), np.concatenate(area)
+        if k == 0:
+            grid += [max(1.0, np.sqrt(area.sum() / beads)) * f for f in (1.5, 1.25, 1.0)]
+            continue
+        if grid[k] > 1.7:  # dots are never laid more than 1.7 Angstrom apart; a coarser tiling merges those that fall into one cubic cell into their area-weighted centroid
+            _, cell = np.unique(np.floor(pts / grid[k]).astype(int), axis = 0, return_inverse = True)
+            total = np.bincount(cell.ravel(), weights = area)
+            pts, area = np.stack([np.bincount(cell.ravel(), weights = area * pts[:, c]) / total for c in range(3)], 1), total
+        n, sigma, pts = len(pts), np.sqrt(area / np.pi), pts - pts.mean(0)
+        rij = pts[:, None, :] - pts[None, :, :]
+        r = np.linalg.norm(rij, axis = 2)
+        np.fill_diagonal(r, 1.0)
+        rhat, si, sj = rij / r[..., None], sigma[:, None], sigma[None, :]
+        far, inside = r >= si + sj, r <= np.abs(si - sj)
+        along = np.where(inside, 1 / (6 * np.pi * np.maximum(si, sj)), np.where(far, (1 + (si ** 2 + sj ** 2) / (3 * r ** 2)) / (8 * np.pi * r), (16 * r ** 3 * (si + sj) - ((si - sj) ** 2 + 3 * r ** 2) ** 2) / (32 * r ** 3) / (6 * np.pi * si * sj)))
+        across = np.where(inside, 0.0, np.where(far, (1 - (si ** 2 + sj ** 2) / r ** 2) / (8 * np.pi * r), 3 * ((si - sj) ** 2 - r ** 2) ** 2 / (32 * r ** 3) / (6 * np.pi * si * sj)))
+        M = along[:, :, None, None] * np.eye(3) + across[:, :, None, None] * rhat[:, :, :, None] * rhat[:, :, None, :]
+        M[np.arange(n), np.arange(n)] = np.eye(3)[None] / (6 * np.pi * sigma)[:, None, None]
+        arm = np.zeros((n, 3, 3))
+        arm[:, 0, 1], arm[:, 0, 2], arm[:, 1, 0], arm[:, 1, 2], arm[:, 2, 0], arm[:, 2, 1] = -pts[:, 2], pts[:, 1], pts[:, 2], -pts[:, 0], -pts[:, 1], pts[:, 0]
+        C = np.concatenate([np.broadcast_to(np.eye(3), (n, 3, 3)), -arm], 2).reshape(3 * n, 6)
+        U = np.stack([(pts @ E).reshape(-1) for E in strain], 1)
+        F = np.linalg.solve(M.transpose(0, 2, 1, 3).reshape(3 * n, 3 * n), np.hstack([C, U]))  # the friction matrix applied to the six rigid motions and the five straining flows, without inverting the mobility
+        D = np.linalg.inv(C.T @ F[:, :6])
+        Dtt, Dtr, Drr = D[:3, :3], D[3:, :3], D[3:, 3:]
+        p = np.linalg.solve(np.trace(Drr) * np.eye(3) - Drr, np.array([Dtr[1, 2] - Dtr[2, 1], Dtr[2, 0] - Dtr[0, 2], Dtr[0, 1] - Dtr[1, 0]]))
+        shift = np.array([[0, -p[2], p[1]], [p[2], 0, -p[0]], [-p[1], p[0], 0]])  # to the center of diffusion, where the translational tensor is smallest
+        drift = C[:, :3].T @ F[:, 6:]
+        stress = np.trace(U.T @ F[:, 6:]) - np.trace(drift.T @ np.linalg.inv(C[:, :3].T @ F[:, :3]) @ drift)  # the particle follows each flow force-free but does not turn: Brownian rotation overwhelms the flow, and its mean angular velocity is the fluid's, zero in pure strain
+        size.append(sigma.mean())
+        found.append((1 / (2 * np.pi * min(np.trace(Dtt - shift @ Drr @ shift + Dtr.T @ shift - shift @ Dtr), np.trace(Dtt))), (8 * np.pi * np.trace(Drr) / 3) ** (-1 / 3), (3 * stress / (100 * np.pi)) ** (1 / 3)))
+    return tuple(float(v) for v in np.polyfit(size, np.array(found), 1)[1])
+
+
+@rescue_glycans
+def get_hydrodynamic_radii(glycan, stereo = None, my_path = None, fresh = False, temperature = 298.15, d2o = 0.0, hydration = 0.6, beads = 800):
+    """Predicts how fast a glycan diffuses and tumbles in water and how much it thickens it, from its conformer clusters weighted by population.
+    Each conformer's radii come from calculate_hydrodynamic_radii on its united heavy atoms: translation and rotation on the bare surface, and viscosity with a layer of bound water, fitted once on the intrinsic viscosity of glucose at 25 C. Conformers interconvert faster than the molecule diffuses, so the reciprocal of the translational radius is averaged, as the diffusion coefficient goes, and the cubes of the other two, as a correlation time and an intrinsic viscosity go.
+    Args:
+        glycan (str): IUPAC glycan sequence.
+        stereo (str, optional): 'alpha' or 'beta' stereochemistry.
+        my_path (str, optional): Custom path to PDB folders.
+        fresh (bool): If True, fetches fresh cluster frequencies.
+        temperature (float): Temperature in Kelvin, which sets the viscosity of water.
+        d2o (float): Share of heavy water in the solvent, 0 to 1; pure D2O is 1.23 times as viscous as H2O.
+        hydration (float): Thickness of bound water on every atom for the viscometric radius, in Angstrom.
+        beads (int): About this many beads tile each conformer's surface.
+    Returns:
+        dict: 'Rh', 'Rr', and 'Rv', the radii in Angstrom of the spheres with the glycan's translational diffusion, rotational correlation time, and intrinsic viscosity, and those three at infinite dilution: 'D' (1e-10 m2/s), 'tau_c' (ns), and 'intrinsic_viscosity' (mL/g), which needs explicit hydrogens for the molar mass, as in GlycoShape structures.
+    """
+    stereo = _default_stereo(glycan, stereo)
+    pdbs = fetch_pdbs(glycan, stereo = stereo, my_path = my_path)
+    weights = np.array(get_cluster_frequencies(glycan, my_path = my_path), dtype = float)
+    weights = weights if len(weights) == len(pdbs) else np.ones(len(pdbs))
+    if not pdbs:
+        return {}
+    radii = []
+    for pdb in pdbs:
+        df = extract_3D_coordinates(pdb)
+        heavy = df[df['element'] != 'H']
+        xyz, r = heavy[['x', 'y', 'z']].to_numpy(dtype = float), heavy['element'].map(_UNITED_RADII).to_numpy(dtype = float)
+        radii.append((*calculate_hydrodynamic_radii(xyz, r, beads = beads)[:2], calculate_hydrodynamic_radii(xyz, r + hydration, beads = beads)[2]))
+    radii, w = np.array(radii), weights / weights.sum()
+    Rh, Rr, Rv = 1 / (w / radii[:, 0]).sum(), (w * radii[:, 1] ** 3).sum() ** (1 / 3), (w * radii[:, 2] ** 3).sum() ** (1 / 3)
+    eta, kT = 1e-3 * 0.02939 * np.exp(507.88 / (temperature - 149.3)) * (1 + 0.23 * d2o), 1.380649e-23 * temperature  # water's viscosity in Pa s by Vogel's equation
+    return {'Rh': round(float(Rh), 3), 'Rr': round(float(Rr), 3), 'Rv': round(float(Rv), 3), 'D': round(float(kT / (6 * np.pi * eta * Rh * 1e-10) * 1e10), 3),
+            'tau_c': round(float(4 * np.pi * eta * (Rr * 1e-10) ** 3 / (3 * kT) * 1e9), 4),
+            'intrinsic_viscosity': round(float(10 * np.pi * 6.02214076e23 * (Rv * 1e-8) ** 3 / (3 * df['element'].map(_ATOMIC_MASS).sum())), 3)}

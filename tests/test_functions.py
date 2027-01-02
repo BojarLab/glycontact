@@ -1370,3 +1370,25 @@ def test_fragment_library_hydroxyls():
             if len(near) == 1 and near[0] in f['ring']:
                 bare.append((f['iupac'], o))
     assert not bare
+
+
+def test_calculate_hydrodynamic_radii():
+    assert calculate_hydrodynamic_radii(np.array([[1.0, 2.0, 3.0]]), np.array([10.0])) == pytest.approx((10, 10, 10), rel = 0.025)
+    rh, rr, rv = calculate_hydrodynamic_radii(np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]), np.array([10.0, 10.0]))
+    assert rh == pytest.approx(13.92, rel = 0.02)  # two touching spheres: friction 1.29 along their axis and 1.449 across it, averaged over orientations as the reciprocals
+    assert rv == pytest.approx(10 * (2 * 3.45 / 2.5) ** (1 / 3), rel = 0.02)  # and an intrinsic viscosity of 3.45 where one sphere has Einstein's 2.5
+    assert rh < rr
+
+
+def test_get_hydrodynamic_radii():
+    result = get_hydrodynamic_radii(TEST_GLYCAN, my_path = TEST_PATH)
+    assert 5 < result['Rh'] < 8 and 5 < result['Rr'] < 9 and result['Rv'] > result['Rh']
+    assert result['D'] == pytest.approx(1.380649e-23 * 298.15 / (6 * np.pi * 0.8913e-3 * result['Rh'] * 1e-10) * 1e10, rel = 1e-3)
+    assert get_hydrodynamic_radii(TEST_GLYCAN, my_path = TEST_PATH, temperature = 278.15, d2o = 1.0)['D'] < 0.5 * result['D']
+
+
+def test_ring_pucker_ketopyranose():
+    ring = {'O6': (1.247, 0.720, 0.250), 'C2': (0.0, 1.440, -0.250), 'C3': (-1.247, 0.720, 0.250), 'C4': (-1.247, -0.720, -0.250), 'C5': (0.0, -1.440, 0.250), 'C6': (1.247, -0.720, -0.250)}
+    atoms = {**ring, 'C1': (0.0, 2.9, 0.2), 'O5': (0.0, -1.5, 1.7)}
+    df = pd.DataFrame([{'residue_number': 1, 'monosaccharide': 'BDF', 'IUPAC': 'Fru', 'atom_name': k, 'x': v[0], 'y': v[1], 'z': v[2]} for k, v in atoms.items()])
+    assert calculate_ring_pucker(df, 1)['conformation'] in ('2C5', '5C2')
